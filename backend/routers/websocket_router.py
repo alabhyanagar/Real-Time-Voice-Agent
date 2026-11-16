@@ -86,7 +86,8 @@ async def audio_websocket_endpoint(websocket: WebSocket):
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
     user_id = str(claims.get("sub"))
-    if not rate_limiter.acquire(user_id):
+    rate_limit_id = user_id if user_id != "anonymous" else f"anon_{session_id}"
+    if not rate_limiter.acquire(rate_limit_id):
         await websocket.close(code=status.WS_1013_TRY_AGAIN_LATER)
         return
 
@@ -97,10 +98,11 @@ async def audio_websocket_endpoint(websocket: WebSocket):
     await websocket.accept()
     if not hasattr(websocket, "scope"):
         websocket.scope = {}
+    session = session_manager.create(session_id, user_id, _claim_scopes(claims), _claim_tenant(claims, user_id))
     websocket.scope["voice_session_id"] = session_id
     websocket.scope["voice_user_id"] = user_id
     websocket.scope["voice_sequence"] = 0
-    websocket.scope["voice_generation_id"] = str(uuid4())
+    websocket.scope["voice_generation_id"] = session.generation_id
     client_ip = websocket.client.host if websocket.client else "unknown"
     logger.info(f"Client connected for live voice pipeline: {client_ip}")
 
@@ -111,14 +113,13 @@ async def audio_websocket_endpoint(websocket: WebSocket):
     )
     await websocket.send_json({
         "type": "ready",
-        **_event_metadata(session_id, sequence=_next_sequence(websocket), generation_id=websocket.scope["voice_generation_id"]),
+        **_event_metadata(session_id, sequence=_next_sequence(websocket), generation_id=session.generation_id),
         "server_version": "1.0.0",
         "audio_format": server_audio_format.model_dump(),
     })
 
     # Safely initialize the pipeline orchestrator
     try:
-        session = session_manager.create(session_id, user_id, _claim_scopes(claims), _claim_tenant(claims, user_id))
         try:
             orchestrator = PipelineOrchestrator(websocket, session=session)
         except TypeError as exc:
@@ -160,7 +161,7 @@ async def audio_websocket_endpoint(websocket: WebSocket):
             if message.get("type") == "websocket.disconnect":
                 break
 
-            if not rate_limiter.allow_message(user_id):
+            if not rate_limiter.allow_message(rate_limit_id):
                 await _send_error(websocket, session_id, "RATE_LIMITED", "WebSocket message rate exceeded", retryable=True)
                 await websocket.close(code=status.WS_1013_TRY_AGAIN_LATER)
                 break
@@ -201,7 +202,11 @@ async def audio_websocket_endpoint(websocket: WebSocket):
                         await websocket.close(code=status.WS_1009_MESSAGE_TOO_BIG)
                         break
                     event = parse_event(text_data, direction="client")
-                    if event.generation_id and event.generation_id != websocket.scope["voice_generation_id"]:
+                    if (
+                        event.type not in {"hello", "audio_format", "ping", "audio_frame", "cancel", "flush"}
+                        and event.generation_id
+                        and event.generation_id != websocket.scope["voice_generation_id"]
+                    ):
                         await _send_error(websocket, session_id, "STALE_GENERATION", "Message belongs to a cancelled generation")
                         continue
                     if isinstance(event, HelloEvent):
@@ -229,8 +234,8 @@ async def audio_websocket_endpoint(websocket: WebSocket):
                             await websocket.close(code=status.WS_1009_MESSAGE_TOO_BIG)
                             break
                     elif isinstance(event, (CancelEvent, FlushEvent)):
-                        websocket.scope["voice_generation_id"] = str(uuid4())
                         await orchestrator.interrupt()
+                        websocket.scope["voice_generation_id"] = getattr(getattr(orchestrator, "session", None), "generation_id", websocket.scope["voice_generation_id"])
                         await websocket.send_json({
                             "type": "audio_flush",
                             **_event_metadata(session_id, sequence=_next_sequence(websocket), generation_id=websocket.scope["voice_generation_id"]),
@@ -248,6 +253,6 @@ async def audio_websocket_endpoint(websocket: WebSocket):
     except Exception as e:
         logger.error(f"WebSocket error with {client_ip}: {str(e)}")
     finally:
-        rate_limiter.release(user_id)
+        rate_limiter.release(rate_limit_id)
         await orchestrator.close()
         session_manager.remove(session_id)

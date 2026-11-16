@@ -231,7 +231,7 @@ class PipelineOrchestrator:
 
         if self.state in ("SPEAKING", "PROCESSING") and is_speech:
             logger.info("Barge-in detected; interrupting agent speech.")
-            await self.interrupt()
+            await self.interrupt(preserve_vad=True)
 
         if self.state == "LISTENING" and self.stt.is_connected:
             await self.stt.send_audio(audio_chunk)
@@ -389,7 +389,7 @@ class PipelineOrchestrator:
             await self._set_state("LISTENING")
             await self._send_state("listening")
 
-    async def interrupt(self):
+    async def interrupt(self, preserve_vad: bool = False):
         await self._set_state("INTERRUPTING")
         cancelled_generation = self.session.generation_id
         self.session.interrupt()
@@ -403,14 +403,11 @@ class PipelineOrchestrator:
         if self.current_task and not self.current_task.done():
             self.current_task.cancel()
         self.tts.cancel()
-        try:
-            await self.memory.set_session_state(self.session.user_id, self._session_id(), state="closed", generation_id=self.session.generation_id)
-        except Exception as exc:
-            logger.warning("Conversation memory close state update failed: %s", exc)
         await self._set_state("LISTENING")
         self.accumulated_transcript = ""
-        self.vad.reset()
-        self.stt.reset_turn()
+        if not preserve_vad:
+            self.vad.reset()
+            self.stt.reset_turn()
         await self._stop_tool_filler()
         await self._send_event(AudioFlushEvent(
             session_id=self._session_id(),
@@ -427,5 +424,9 @@ class PipelineOrchestrator:
         await self.stt.close()
         self.tts.cancel()
         self.session.close()
+        try:
+            await self.memory.set_session_state(self.session.user_id, self._session_id(), state="closed", generation_id=self.session.generation_id)
+        except Exception as exc:
+            logger.warning("Conversation memory close state update failed: %s", exc)
         await self.outbound.close()
         logger.info("Pipeline Orchestrator closed.")

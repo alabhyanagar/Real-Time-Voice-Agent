@@ -54,6 +54,6 @@ The WebSocket test uses a fake orchestrator. It verifies transport behavior with
 
 ## Implementation status
 
-Steps 0–7 of the implementation plan are complete: validated configuration, authenticated/versioned WebSockets, session cancellation, AudioWorklet capture, debounced VAD, bounded playback, LangChain provider abstraction, streaming STT/TTS, and policy-aware tool plumbing. See [`docs/steps_0_7_completion_audit.md`](docs/steps_0_7_completion_audit.md) for the cross-validation.
+The implementation plan's Steps 0–16 are complete, covering the real-time voice pipeline, LangGraph agent and tools, Redis conversation memory, RAG, browser and native clients, observability, deployment hardening, and evaluation. See [`docs/current_state_handoff.md`](docs/current_state_handoff.md) for the current project stage and active work, and [`docs/step16_testing_evaluation.md`](docs/step16_testing_evaluation.md) for the recorded test and benchmark report.
 
-Step 8 is implemented as the tool-free LangGraph conversational boundary. The next plan boundary is the Step 9 tool architecture workshop, followed by Redis short-term memory, Chroma RAG, and production deployment phases.
+The repository is now in post-plan integration and stabilization. The latest local changes adjust 20 ms browser audio framing, WebSocket rate limiting and generation/session lifecycle, interruption cleanup, and static asset routing. Those working-tree changes have not yet been verified or committed.

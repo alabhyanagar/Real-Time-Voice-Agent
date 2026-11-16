@@ -1,5 +1,62 @@
 # Voice Agent Continuation Handoff
 
+## Current project snapshot — 2026-11-16
+
+- **Stage:** The 16-step implementation plan is complete. Current work is
+  post-plan integration and stabilization; do not treat the older Step 8/Step 9
+  milestones later in this file as the current boundary.
+- **Latest committed change:** `97cd126` (2026-11-05), modular frontend assets
+  moved under `frontend/static/` and the product page updated to use them.
+- **Current local changes (uncommitted):**
+  - Browser audio capture now batches 20 ms PCM frames (320 samples at 16 kHz).
+  - WebSocket admission/message rate limiting is adjusted to 12,000/minute, with
+    anonymous clients keyed per session.
+  - Session generation is initialized before the `ready` event, and handshake,
+    audio, and cancellation messages omit generation IDs to avoid stale-generation
+    rejection during control/input traffic.
+  - Barge-in preserves VAD state; session memory is marked closed during final
+    orchestrator cleanup rather than every interruption.
+  - FastAPI serves the modular frontend from `frontend/static/` with a fallback
+    for the older layout.
+  - `.env.example` mirrors the new WebSocket rate limit. `diagram.png` is also
+    present as an untracked file; its purpose has not been established.
+- **Verification status:** These local changes are not recorded as tested. The
+  Step 16 report is a historical snapshot (31 tests, as documented there), not
+  verification of the current working tree. No tests were run while updating
+  this handoff.
+- **Next step:** Review and validate the WebSocket generation/rate-limit and
+  interruption changes together with the 20 ms audio framing and static routing;
+  then refresh the verification report and commit when ready.
+
+## Latest project updates and stage
+
+The implementation includes the browser, Electron, and Android clients; the
+LangGraph agent and policy-controlled tool integrations; Redis memory and RAG;
+telemetry, circuit breakers, deployment files, and test/evaluation coverage.
+See the step and phase documents below for details. This snapshot supersedes
+older “next step” statements in the historical progress log.
+
+## First-release planning — 2026-11-16
+
+- Step 1 (first-release product contract) is complete in
+  `docs/first_release_step1_product_contract.md`.
+- The selected release is a hosted, browser-only private beta. Users access it
+  from a public HTTPS URL. It uses free-tier cloud AI/speech/search providers
+  and open-source services where practical, with live public-web fetching and
+  Google Calendar/Gmail tools protected by explicit confirmation.
+- The no-paid-API constraint means provider free-tier quota, latency, and terms
+  must be evaluated before account creation. Local LLM/STT/TTS services are
+  fallback options, not an end-user deployment requirement.
+- The provider/hosting decision is recorded in
+  `docs/first_release_provider_hosting_decision.md`: Cloud Run, Groq, hosted
+  open-source STT/TTS, Brave Search, Supabase, Upstash Redis, and Google OAuth
+  are the proposed private-beta stack. The next code work is stabilization,
+  quota enforcement, and hosted STT/TTS integration; no external accounts or
+  secrets have been created.
+- The active next implementation task remains the validation and commit of the
+  current audio/WebSocket stabilization changes. Do not begin deferred tools or
+  create provider credentials until that work is complete.
+
 This file is the durable context for continuing implementation if the model or
 conversation quota changes. Read it before making the next code change.
 

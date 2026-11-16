@@ -55,16 +55,21 @@ app.include_router(metrics_router.router, prefix="/api/v1")
 
 # Mount frontend files
 frontend_dir = Path(__file__).resolve().parent.parent / "frontend"
-if frontend_dir.exists():
+static_dir = frontend_dir / "static"
+if static_dir.exists():
+    app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+elif frontend_dir.exists():
     app.mount("/static", StaticFiles(directory=str(frontend_dir)), name="static")
 
+if frontend_dir.exists():
     @app.get("/")
     async def index():
         return FileResponse(str(frontend_dir / "index.html"))
 
     @app.get("/app.js")
     async def get_app_js():
-        return FileResponse(str(frontend_dir / "app_modular.js"), media_type="text/javascript")
+        app_js_path = static_dir / "app_modular.js" if (static_dir / "app_modular.js").exists() else frontend_dir / "app.js"
+        return FileResponse(str(app_js_path), media_type="text/javascript")
 
 
 @app.get("/health")

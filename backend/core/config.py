@@ -149,7 +149,7 @@ class Settings(BaseSettings):
     TWILIO_VOICE_WEBHOOK_URL: str = ""
     TWILIO_STATUS_CALLBACK_URL: str = ""
     TWILIO_ALLOWED_DESTINATIONS: List[str] = Field(default_factory=list)
-    WS_RATE_LIMIT_PER_MINUTE: int = 600
+    WS_RATE_LIMIT_PER_MINUTE: int = 12_000
     WS_MAX_CONNECTIONS_PER_USER: int = 4
     VAD_SPEECH_ONSET_FRAMES: int = 2
     VAD_SILENCE_HANGOVER_FRAMES: int = 5

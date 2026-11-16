@@ -22,14 +22,19 @@ export class VoiceProtocol {
 
     event(type, payload = {}) {
         if (!this.sessionId) return null;
-        return {
+        const msg = {
             type,
             protocol_version: '1.0',
             session_id: this.sessionId,
             turn_id: this.turnId,
             sequence: this.sequence++,
-            generation_id: this.generationId,
             ...payload,
         };
+        // Omit generation_id for handshake, audio input, and cancellation frames
+        const unversionedTypes = ['hello', 'audio_format', 'ping', 'audio_frame', 'cancel', 'flush'];
+        if (!unversionedTypes.includes(type) && this.generationId) {
+            msg.generation_id = this.generationId;
+        }
+        return msg;
     }
 }
