@@ -136,7 +136,7 @@ class ToolExecutor:
         result = ToolResult(tool_name=request.tool_name, call_id=request.call_id, status="success", output=output, audit_id=audit.audit_id)
         if request.idempotency_key:
             self._idempotent_results[request.idempotency_key] = result
-        await self._emit({"tool_name": request.tool_name, "call_id": request.call_id, "status": "completed"})
+        await self._emit({"tool_name": request.tool_name, "call_id": request.call_id, "status": "completed", "output": output})
         return result
 
     async def execute_confirmation(self, confirmation_id: str, context: ToolContext) -> ToolResult:

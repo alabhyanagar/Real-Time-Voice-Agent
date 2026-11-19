@@ -191,7 +191,24 @@ function renderCitations(citations) {
     if (!citationLog) return;
     citationLog.replaceChildren(...citations.map((citation) => {
         const item = document.createElement('div');
-        item.textContent = `[${citation.citation_id}] ${citation.filename || citation.source_id || 'Document'}`;
+        item.className = 'p-2 rounded bg-slate-800/60 border border-slate-700/60 text-xs mb-1.5';
+        if (citation.url) {
+            const link = document.createElement('a');
+            link.href = citation.url;
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+            link.className = 'font-semibold text-blue-400 hover:text-blue-300 underline block truncate';
+            link.textContent = `[${citation.citation_id}] ${citation.title || citation.source || citation.url}`;
+            item.appendChild(link);
+            if (citation.snippet) {
+                const snip = document.createElement('div');
+                snip.className = 'text-slate-400 text-xs mt-1 line-clamp-2';
+                snip.textContent = citation.snippet;
+                item.appendChild(snip);
+            }
+        } else {
+            item.textContent = `[${citation.citation_id}] ${citation.filename || citation.source_id || 'Document'}`;
+        }
         return item;
     }));
 }

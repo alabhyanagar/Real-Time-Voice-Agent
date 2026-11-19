@@ -174,6 +174,31 @@ class PipelineOrchestrator:
             self._filler_task = asyncio.create_task(self._stream_tool_filler())
         elif status in {"completed", "failed"}:
             await self._stop_tool_filler()
+            if status == "completed" and name == "web_search":
+                try:
+                    raw_output = payload.get("output")
+                    if raw_output and isinstance(raw_output, str):
+                        data = json.loads(raw_output)
+                        items = data.get("items", [])
+                        if items:
+                            citations = [
+                                {
+                                    "citation_id": idx + 1,
+                                    "title": item.get("title", ""),
+                                    "url": item.get("url", ""),
+                                    "snippet": item.get("snippet", ""),
+                                    "source": item.get("source", ""),
+                                }
+                                for idx, item in enumerate(items)
+                            ]
+                            await self._send_event(UiCardEvent(
+                                session_id=self._session_id(),
+                                turn_id=self.turn_id,
+                                card_type="citations",
+                                payload={"citations": citations},
+                            ))
+                except Exception as exc:
+                    logger.debug("Could not parse web_search citations for UI: %s", exc)
 
     async def handle_tool_confirmation(self, confirmation_id: str, approved: bool):
         """Execute or reject a user-bound pending tool confirmation."""

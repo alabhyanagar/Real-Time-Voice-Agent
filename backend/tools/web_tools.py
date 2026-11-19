@@ -82,12 +82,16 @@ class WebService:
             url = item.get("url") or item.get("link")
             if not url:
                 continue
-            output.append({
+            age = item.get("page_age") or item.get("age")
+            entry = {
                 "title": str(item.get("title") or item.get("name") or url)[:300],
                 "url": str(url),
                 "snippet": str(item.get("snippet") or item.get("description") or item.get("text") or "")[:1000],
                 "source": urlparse(str(url)).hostname,
-            })
+            }
+            if age:
+                entry["page_age"] = str(age)
+            output.append(entry)
             if len(output) >= max_results:
                 break
         return output
@@ -105,7 +109,10 @@ class WebService:
         params = {"q": query, "count": max_results, "format": "json"}
         headers = {"User-Agent": settings.WEB_USER_AGENT, "Accept": "application/json"}
         if settings.WEB_SEARCH_API_KEY:
-            headers["Authorization"] = f"Bearer {settings.WEB_SEARCH_API_KEY}"
+            if getattr(settings, "WEB_SEARCH_PROVIDER", "brave") == "brave" or "api.search.brave.com" in endpoint:
+                headers["X-Subscription-Token"] = settings.WEB_SEARCH_API_KEY
+            else:
+                headers["Authorization"] = f"Bearer {settings.WEB_SEARCH_API_KEY}"
         client = self.client or httpx.Client(timeout=settings.WEB_FETCH_TIMEOUT_SECONDS, follow_redirects=False)
         close = self.client is None
         try:
@@ -149,7 +156,9 @@ class WebService:
             text = re.sub(r"(?is)<(script|style|noscript).*?>.*?</\1>", " ", text)
             text = re.sub(r"(?s)<[^>]+>", " ", text)
             text = html.unescape(re.sub(r"\s+", " ", text)).strip()
-        return json.dumps({"url": current, "retrieved_at": datetime.now(timezone.utc).isoformat(), "content_type": content_type, "title": title, "text": text[: settings.WEB_MAX_RESPONSE_BYTES]}, separators=(",", ":"))
+        bounded_text = text[: settings.WEB_MAX_RESPONSE_BYTES]
+        safe_text = f"<<<EXTERNAL_UNTRUSTED_CONTENT source=\"{current}\">>>\n{bounded_text}\n<<<END_EXTERNAL_UNTRUSTED_CONTENT>>>"
+        return json.dumps({"url": current, "retrieved_at": datetime.now(timezone.utc).isoformat(), "content_type": content_type, "title": title, "text": safe_text}, separators=(",", ":"))
 
     @staticmethod
     def summarize(*, source: str, max_sentences: int = 5) -> str:
