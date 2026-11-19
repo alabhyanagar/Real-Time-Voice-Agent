@@ -29,23 +29,27 @@ class VADService:
         )
         self._load_model()
 
-    def _load_model(self):
-        """Loads the pre-trained enterprise-grade Silero VAD model via torch.hub."""
+    @classmethod
+    def preload_model(cls) -> bool:
+        """Preloads and caches the Silero VAD model during application startup."""
         try:
-            with self._model_lock:
-                if self.__class__._model_cache is None:
+            with cls._model_lock:
+                if cls._model_cache is None:
                     torch.set_num_threads(1)
-                    self.__class__._model_cache, self.__class__._utils_cache = torch.hub.load(
+                    cls._model_cache, cls._utils_cache = torch.hub.load(
                         repo_or_dir="snakers4/silero-vad", model="silero_vad",
                         force_reload=False, trust_repo=True
                     )
-                self.model, self.utils = self.__class__._model_cache, self.__class__._utils_cache
-            logger.info("Silero VAD model loaded successfully.")
+            logger.info("Silero VAD model preloaded successfully.")
+            return True
         except Exception as e:
-            # A deployment can preload the model at startup; retain a safe energy
-            # fallback so the gateway remains available while the model downloads.
-            logger.error("Failed to load Silero VAD model: %s", e)
-            self.model = None
+            logger.error("Failed to preload Silero VAD model: %s", e)
+            return False
+
+    def _load_model(self):
+        """Loads the pre-trained enterprise-grade Silero VAD model via torch.hub."""
+        self.preload_model()
+        self.model, self.utils = self.__class__._model_cache, self.__class__._utils_cache
 
     def process_chunk(self, audio_chunk: bytes) -> float:
         """

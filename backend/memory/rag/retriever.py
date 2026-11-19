@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from backend.core.config import settings
+from backend.core.lifecycle import runtime_resources
 
 from .citations import build_cited_context
 from .query_rewriter import QueryRewriter
@@ -32,17 +33,18 @@ def _cosine(left: list[float], right: list[float]) -> float:
 
 
 class RAGStore:
-    def __init__(self, *, path: str | None = None, collection_name: str = "voice_agent_documents", max_document_bytes: int | None = None):
+    def __init__(self, *, path: str | None = None, collection_name: str = "voice_agent_documents", max_document_bytes: int | None = None, client: Any | None = None):
         self.path = Path(path or settings.CHROMA_PATH)
         self.collection_name = collection_name
         self.max_document_bytes = max_document_bytes or settings.RAG_MAX_DOCUMENT_BYTES
         self._lock = threading.RLock()
-        self._chroma = None
+        self._chroma = client or getattr(runtime_resources, "chroma", None)
         self._fallback_path = self.path / "rag_fallback.json"
         try:
-            import chromadb
-            self.path.mkdir(parents=True, exist_ok=True)
-            self._chroma = chromadb.PersistentClient(path=str(self.path))
+            if self._chroma is None:
+                import chromadb
+                self.path.mkdir(parents=True, exist_ok=True)
+                self._chroma = chromadb.PersistentClient(path=str(self.path))
             self.collection = self._chroma.get_or_create_collection(name=collection_name, metadata={"hnsw:space": "cosine"})
         except Exception:
             self.collection = None

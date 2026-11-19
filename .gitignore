@@ -48,6 +48,8 @@ cover/
 # Environments & Local Secrets
 .env
 .env.*
+.claude/
+download.png
 !.env.example
 venv/
 ENV/

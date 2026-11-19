@@ -27,12 +27,15 @@ def authenticate_websocket(websocket: WebSocket) -> dict[str, Any] | None:
     try:
         import jwt
 
-        options: dict[str, Any] = {"algorithms": [settings.JWT_ALGORITHM]}
+        kwargs: dict[str, Any] = {
+            "algorithms": [settings.JWT_ALGORITHM],
+            "options": {"verify_exp": True},
+        }
         if settings.JWT_ISSUER:
-            options["issuer"] = settings.JWT_ISSUER
+            kwargs["issuer"] = settings.JWT_ISSUER
         if settings.JWT_AUDIENCE:
-            options["audience"] = settings.JWT_AUDIENCE
-        claims = jwt.decode(token, settings.JWT_SECRET, **options)
+            kwargs["audience"] = settings.JWT_AUDIENCE
+        claims = jwt.decode(token, settings.JWT_SECRET, **kwargs)
         if not claims.get("sub"):
             return None
         return claims
@@ -53,12 +56,15 @@ def authenticate_http(request: Request) -> dict[str, Any] | None:
     try:
         import jwt
 
-        options: dict[str, Any] = {"algorithms": [settings.JWT_ALGORITHM]}
+        kwargs: dict[str, Any] = {
+            "algorithms": [settings.JWT_ALGORITHM],
+            "options": {"verify_exp": True},
+        }
         if settings.JWT_ISSUER:
-            options["issuer"] = settings.JWT_ISSUER
+            kwargs["issuer"] = settings.JWT_ISSUER
         if settings.JWT_AUDIENCE:
-            options["audience"] = settings.JWT_AUDIENCE
-        claims = jwt.decode(token, settings.JWT_SECRET, **options)
+            kwargs["audience"] = settings.JWT_AUDIENCE
+        claims = jwt.decode(token, settings.JWT_SECRET, **kwargs)
         return claims if claims.get("sub") else None
     except Exception:
         return None

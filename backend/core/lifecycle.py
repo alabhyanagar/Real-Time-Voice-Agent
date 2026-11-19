@@ -15,10 +15,16 @@ class RuntimeResources:
 
     async def startup(self) -> None:
         self.dependencies = {"configuration": "ready", "telemetry": "configured"}
+        try:
+            from backend.services.vad_service import VADService
+            vad_ok = VADService.preload_model()
+            self.dependencies["vad_model"] = "ready" if vad_ok else "fallback"
+        except Exception:
+            self.dependencies["vad_model"] = "failed"
         if settings.MEMORY_REDIS_REQUIRED or settings.REQUIRE_EXTERNAL_SERVICES:
             try:
                 import redis.asyncio as redis
-                self.redis = redis.from_url(settings.REDIS_URL, decode_responses=True)
+                self.redis = redis.from_url(settings.REDIS_URL, decode_responses=True, socket_connect_timeout=2.0)
                 await self.redis.ping()
                 self.dependencies["redis"] = "ready"
 
@@ -47,6 +53,12 @@ class RuntimeResources:
                 continue
             if hasattr(resource, "dispose"):
                 result = resource.dispose()
+                if hasattr(result, "__await__"):
+                    await result
+                continue
+            aclose = getattr(resource, "aclose", None)
+            if aclose:
+                result = aclose()
                 if hasattr(result, "__await__"):
                     await result
                 continue
