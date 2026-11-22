@@ -66,6 +66,20 @@ if frontend_dir.exists():
     async def index():
         return FileResponse(str(frontend_dir / "index.html"))
 
+    @app.get("/privacy")
+    async def privacy():
+        privacy_path = frontend_dir / "privacy.html"
+        if privacy_path.exists():
+            return FileResponse(str(privacy_path))
+        return FileResponse(str(frontend_dir / "index.html"))
+
+    @app.get("/support")
+    async def support():
+        support_path = frontend_dir / "support.html"
+        if support_path.exists():
+            return FileResponse(str(support_path))
+        return FileResponse(str(frontend_dir / "index.html"))
+
     @app.get("/app.js")
     async def get_app_js():
         app_js_path = static_dir / "app_modular.js" if (static_dir / "app_modular.js").exists() else frontend_dir / "app.js"

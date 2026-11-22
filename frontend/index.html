@@ -88,9 +88,32 @@
     <div id="live-announcement" class="sr-only" aria-live="assertive" aria-atomic="true"></div>
 
     <!-- Footer -->
-    <footer class="text-xs text-slate-600 text-center">
-        Enterprise Cascade Architecture &bull; Silero VAD + Deepgram + Groq + ElevenLabs
+    <footer class="text-xs text-slate-600 text-center space-y-1">
+        <div>Enterprise Cascade Architecture &bull; Silero VAD + Groq + Brave Search</div>
+        <div class="space-x-3 text-slate-500">
+            <a href="/privacy" target="_blank" class="hover:text-cyan-400 underline">Privacy Policy</a>
+            <span>&bull;</span>
+            <a href="/support" target="_blank" class="hover:text-cyan-400 underline">Support</a>
+        </div>
     </footer>
+
+    <!-- Action Confirmation Modal -->
+    <div id="confirmation-modal" class="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4" hidden>
+        <div class="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">
+            <div class="flex items-center space-x-2 text-amber-400 font-semibold text-sm">
+                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/></svg>
+                <span>Action Confirmation Required</span>
+            </div>
+            <p id="confirmation-prompt" class="text-sm text-slate-200"></p>
+            <div class="text-xs text-slate-400 bg-slate-950/60 p-2.5 rounded-lg border border-slate-800">
+                Action: <span id="confirmation-tool" class="font-mono text-cyan-300"></span>
+            </div>
+            <div class="flex justify-end space-x-3 pt-2">
+                <button id="confirm-reject-btn" type="button" class="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg transition">Reject</button>
+                <button id="confirm-approve-btn" type="button" class="px-4 py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-semibold rounded-lg transition shadow-md">Approve &amp; Execute</button>
+            </div>
+        </div>
+    </div>
 
     <!-- Frontend App Logic -->
     <script src="/static/playback-queue.js"></script>

@@ -212,9 +212,41 @@ function renderCitations(citations) {
         return item;
     }));
 }
+const confirmationModal = document.getElementById('confirmation-modal');
+const confirmationPrompt = document.getElementById('confirmation-prompt');
+const confirmationTool = document.getElementById('confirmation-tool');
+const confirmApproveBtn = document.getElementById('confirm-approve-btn');
+const confirmRejectBtn = document.getElementById('confirm-reject-btn');
+
 function showConfirmation(data) {
-    const approved = window.confirm(`${data.prompt}\n\nTool: ${data.tool_name}`);
-    send('tool_confirmation_response', { confirmation_id: data.confirmation_id, approved });
+    if (!confirmationModal) {
+        const approved = window.confirm(`${data.prompt}\n\nTool: ${data.tool_name}`);
+        send('tool_confirmation_response', { confirmation_id: data.confirmation_id, approved });
+        return;
+    }
+    if (confirmationPrompt) confirmationPrompt.textContent = data.prompt || 'Please confirm execution of this action.';
+    if (confirmationTool) confirmationTool.textContent = data.tool_name || 'external action';
+    confirmationModal.hidden = false;
+
+    const cleanup = () => {
+        confirmationModal.hidden = true;
+        if (confirmApproveBtn) confirmApproveBtn.onclick = null;
+        if (confirmRejectBtn) confirmRejectBtn.onclick = null;
+    };
+
+    if (confirmApproveBtn) {
+        confirmApproveBtn.onclick = () => {
+            cleanup();
+            send('tool_confirmation_response', { confirmation_id: data.confirmation_id, approved: true });
+        };
+    }
+
+    if (confirmRejectBtn) {
+        confirmRejectBtn.onclick = () => {
+            cleanup();
+            send('tool_confirmation_response', { confirmation_id: data.confirmation_id, approved: false });
+        };
+    }
 }
 function showError(message) { errorBanner.textContent = message; errorBanner.hidden = false; setVisualState('error'); liveAnnouncement.textContent = message; }
 function clearError() { errorBanner.hidden = true; errorBanner.textContent = ''; telemetry.reset(); }
