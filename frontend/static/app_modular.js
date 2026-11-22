@@ -250,3 +250,66 @@ function showConfirmation(data) {
 }
 function showError(message) { errorBanner.textContent = message; errorBanner.hidden = false; setVisualState('error'); liveAnnouncement.textContent = message; }
 function clearError() { errorBanner.hidden = true; errorBanner.textContent = ''; telemetry.reset(); }
+
+// Google Workspace and Data Controls
+const googleConnectBtn = document.getElementById('google-connect-btn');
+const googleDisconnectBtn = document.getElementById('google-disconnect-btn');
+const googleStatusText = document.getElementById('google-status');
+const exportTranscriptBtn = document.getElementById('export-transcript-btn');
+const deleteDataBtn = document.getElementById('delete-data-btn');
+
+if (googleConnectBtn) {
+    googleConnectBtn.addEventListener('click', () => {
+        const scopes = [
+            'https://www.googleapis.com/auth/gmail.readonly',
+            'https://www.googleapis.com/auth/calendar.readonly',
+            'https://www.googleapis.com/auth/calendar.events',
+            'https://www.googleapis.com/auth/gmail.send'
+        ].join(' ');
+        window.open(`/api/v1/oauth/google/start?scopes=${encodeURIComponent(scopes)}`, '_blank');
+    });
+}
+
+if (googleDisconnectBtn) {
+    googleDisconnectBtn.addEventListener('click', async () => {
+        try {
+            const resp = await fetch('/api/v1/oauth/google/revoke', { method: 'POST' });
+            if (resp.ok && googleStatusText) {
+                googleStatusText.textContent = 'Status: Disconnected';
+            }
+        } catch (e) {
+            console.error('Revoke failed', e);
+        }
+    });
+}
+
+if (exportTranscriptBtn) {
+    exportTranscriptBtn.addEventListener('click', () => {
+        const items = Array.from(transcriptLog?.children || []).map(el => el.textContent.trim()).filter(Boolean);
+        const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify({
+            exported_at: new Date().toISOString(),
+            transcript: items
+        }, null, 2));
+        const downloadAnchor = document.createElement('a');
+        downloadAnchor.setAttribute("href", dataStr);
+        downloadAnchor.setAttribute("download", `transcript-${Date.now()}.json`);
+        document.body.appendChild(downloadAnchor);
+        downloadAnchor.click();
+        downloadAnchor.remove();
+    });
+}
+
+if (deleteDataBtn) {
+    deleteDataBtn.addEventListener('click', async () => {
+        if (transcriptLog) {
+            transcriptLog.innerHTML = '<p class="text-slate-500 italic">Conversation cleared.</p>';
+        }
+        if (citationLog) citationLog.innerHTML = '';
+        if (toolLog) toolLog.innerHTML = '';
+        try {
+            await fetch('/api/v1/memory/forget', { method: 'POST' });
+        } catch (e) {
+            // Ignore if memory endpoint differs
+        }
+    });
+}

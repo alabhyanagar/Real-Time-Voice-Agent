@@ -22,6 +22,7 @@ from backend.protocol.messages import (
     UiCardEvent,
 )
 from backend.services.llm_service import LLMService
+from backend.core.quota_manager import quota_manager
 from backend.integrations.google_oauth import get_default_google_oauth_service
 from backend.integrations.microsoft_oauth import get_default_microsoft_oauth_service
 from backend.services.stt_service import STTService
@@ -272,6 +273,17 @@ class PipelineOrchestrator:
 
         if is_final and text.strip() and self.state == "LISTENING":
             self.turn_id = self.session.begin_turn()
+            allowed, quota_warning = await quota_manager.check_turn(self.session.user_id)
+            if not allowed:
+                await self._send_event(ErrorEvent(
+                    session_id=self._session_id(),
+                    code="QUOTA_EXCEEDED",
+                    message=quota_warning,
+                    recoverable=True,
+                ))
+                await self._set_state("IDLE")
+                await self._send_state("idle")
+                return
             await self._set_state("PROCESSING")
             await self._send_state("processing")
             self.conversation_history.append({"role": "user", "content": text})

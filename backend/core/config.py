@@ -95,6 +95,10 @@ class Settings(BaseSettings):
     JWT_ALGORITHM: str = "HS256"
     JWT_EXPIRE_SECONDS: int = 3600
     REQUIRE_EXTERNAL_SERVICES: bool = False
+    QUOTA_ENABLED: bool = True
+    QUOTA_MAX_TURNS_PER_DAY: int = 50
+    QUOTA_MAX_VOICE_MINUTES_PER_DAY: float = 20.0
+    QUOTA_MAX_SEARCHES_PER_DAY: int = 15
     TOOL_EXECUTION_TIMEOUT_SECONDS: float = 15.0
     MAX_TOOL_CALLS_PER_TURN: int = 4
     TOOLS_ENABLED: bool = False
