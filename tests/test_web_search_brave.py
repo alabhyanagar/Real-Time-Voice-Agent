@@ -129,6 +129,73 @@ class BraveSearchWebToolTests(unittest.TestCase):
             self.assertIn("<<<END_EXTERNAL_UNTRUSTED_CONTENT>>>", payload["text"])
             self.assertIn("Hello World", payload["text"])
 
+    def test_search_falls_back_to_public_duckduckgo_without_api_key(self):
+        ddg_html = (
+            '<div class="result"><a class="result__a" href="https://docs.python.org/3/whatsnew/3.13.html">'
+            'What&#x27;s New In Python 3.13</a>'
+            '<a class="result__snippet">Summary of release highlights in Python 3.13.</a></div>'
+        )
+        mock_response = MagicMock()
+        mock_response.content = ddg_html.encode("utf-8")
+        mock_response.encoding = "utf-8"
+        mock_response.raise_for_status = MagicMock()
+
+        mock_client = MagicMock()
+        mock_client.get.return_value = mock_response
+
+        mock_settings = SimpleNamespace(
+            WEB_SEARCH_PROVIDER="brave",
+            WEB_SEARCH_ENDPOINT="https://api.search.brave.com/res/v1/web/search",
+            WEB_SEARCH_API_KEY="",
+            WEB_ALLOWED_DOMAINS=[],
+            WEB_MAX_RESULTS=5,
+            WEB_MAX_RESPONSE_BYTES=1_000_000,
+            WEB_FETCH_TIMEOUT_SECONDS=10.0,
+            WEB_USER_AGENT="RealTimeVoiceAgent/1.0",
+        )
+
+        with patch("backend.tools.web_tools.settings", mock_settings):
+            service = WebService(client=mock_client)
+            payload = json.loads(service.search(query="python 3.13", max_results=3))
+            self.assertEqual(len(payload["items"]), 1)
+            self.assertEqual(payload["items"][0]["url"], "https://docs.python.org/3/whatsnew/3.13.html")
+            self.assertIn("Python 3.13", payload["items"][0]["title"])
+            self.assertEqual(payload["items"][0]["source"], "docs.python.org")
+
+    def test_orchestrator_web_search_emits_citation_ui_card(self):
+        import asyncio
+        from types import SimpleNamespace as _NS
+        from backend.services.pipeline_orchestrator import PipelineOrchestrator
+
+        events = []
+
+        async def run():
+            orch = PipelineOrchestrator.__new__(PipelineOrchestrator)
+            orch.websocket = _NS(scope={"voice_session_id": "s1", "voice_sequence": 0})
+            orch.session = _NS(session_id="s1", user_id="u1", generation_id="g1")
+            orch.turn_id = "t1"
+            orch._sequence = 0
+            orch._filler_task = None
+
+            async def fake_send(payload):
+                events.append(payload)
+
+            orch._safe_send_json = fake_send
+            await orch.handle_tool_event({
+                "tool_name": "web_search",
+                "status": "completed",
+                "call_id": "c1",
+                "output": json.dumps({
+                    "items": [{"title": "Example", "url": "https://example.com", "snippet": "Snippet", "source": "example.com"}]
+                }),
+            })
+
+        asyncio.run(run())
+        ui_cards = [e for e in events if e.get("type") == "ui_card"]
+        self.assertEqual(len(ui_cards), 1)
+        self.assertEqual(ui_cards[0]["card_type"], "citations")
+        self.assertEqual(ui_cards[0]["payload"]["citations"][0]["url"], "https://example.com")
+
 
 if __name__ == "__main__":
     unittest.main()

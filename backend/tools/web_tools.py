@@ -8,7 +8,7 @@ import json
 import re
 import socket
 from datetime import datetime, timezone
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 import httpx
 from langchain_core.tools import tool
@@ -96,6 +96,43 @@ class WebService:
                 break
         return output
 
+    @staticmethod
+    def _parse_duckduckgo_html(raw_html: str, max_results: int) -> list[dict]:
+        """Parse DuckDuckGo HTML search results into normalized citation items."""
+        link_pattern = re.compile(
+            r'<a[^>]*class=["\'][^"\']*result__a[^"\']*["\'][^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
+            re.IGNORECASE | re.DOTALL,
+        )
+        snippet_pattern = re.compile(
+            r'<a[^>]*class=["\'][^"\']*result__snippet[^"\']*["\'][^>]*>(.*?)</a>',
+            re.IGNORECASE | re.DOTALL,
+        )
+        links = list(link_pattern.finditer(raw_html))
+        snippets = [html.unescape(re.sub(r"<[^>]+>", "", m.group(1))).strip() for m in snippet_pattern.finditer(raw_html)]
+        results: list[dict] = []
+        for idx, match in enumerate(links):
+            href = html.unescape(match.group(1)).strip()
+            if href.startswith("//"):
+                href = f"https:{href}"
+            parsed_href = urlparse(href)
+            if "duckduckgo.com" in (parsed_href.hostname or "") and parsed_href.path.startswith("/l/"):
+                uddg = parse_qs(parsed_href.query).get("uddg")
+                if uddg:
+                    href = unquote(uddg[0])
+            if not href.startswith(("http://", "https://")):
+                continue
+            title = html.unescape(re.sub(r"<[^>]+>", "", match.group(2))).strip() or href
+            snippet = snippets[idx] if idx < len(snippets) else ""
+            results.append({
+                "title": title[:300],
+                "url": href,
+                "snippet": snippet[:1000],
+                "source": urlparse(href).hostname,
+            })
+            if len(results) >= max_results:
+                break
+        return results
+
     def search(self, *, query: str, max_results: int = 5, domains: list[str] | None = None) -> str:
         query = query.strip()
         if not query or len(query) > 500:
@@ -103,28 +140,58 @@ class WebService:
         if max_results <= 0 or max_results > settings.WEB_MAX_RESULTS:
             raise WebToolError(f"max_results must be between 1 and {settings.WEB_MAX_RESULTS}")
         endpoint = settings.WEB_SEARCH_ENDPOINT.strip()
-        if not endpoint:
+        provider = getattr(settings, "WEB_SEARCH_PROVIDER", "brave")
+        use_ddg_fallback = (
+            not settings.WEB_SEARCH_API_KEY
+            and provider == "brave"
+            and (not endpoint or "api.search.brave.com" in endpoint)
+        )
+        if not endpoint and not use_ddg_fallback:
             raise WebToolError("Web search is not configured")
-        endpoint = self._validate_url(endpoint, allowed_domains=settings.WEB_ALLOWED_DOMAINS)
-        params = {"q": query, "count": max_results, "format": "json"}
-        headers = {"User-Agent": settings.WEB_USER_AGENT, "Accept": "application/json"}
-        if settings.WEB_SEARCH_API_KEY:
-            if getattr(settings, "WEB_SEARCH_PROVIDER", "brave") == "brave" or "api.search.brave.com" in endpoint:
-                headers["X-Subscription-Token"] = settings.WEB_SEARCH_API_KEY
-            else:
-                headers["Authorization"] = f"Bearer {settings.WEB_SEARCH_API_KEY}"
+
         client = self.client or httpx.Client(timeout=settings.WEB_FETCH_TIMEOUT_SECONDS, follow_redirects=False)
         close = self.client is None
+        results: list[dict] = []
         try:
-            response = client.get(endpoint, params=params, headers=headers)
-            response.raise_for_status()
-            payload = json.loads(self._response_bytes(response))
+            if use_ddg_fallback:
+                ddg_url = self._validate_url("https://html.duckduckgo.com/html/", allowed_domains=settings.WEB_ALLOWED_DOMAINS)
+                response = client.get(
+                    ddg_url,
+                    params={"q": query},
+                    headers={"User-Agent": settings.WEB_USER_AGENT, "Accept": "text/html"},
+                )
+                response.raise_for_status()
+                raw_text = self._response_bytes(response).decode(getattr(response, "encoding", None) or "utf-8", errors="replace")
+                results = self._parse_duckduckgo_html(raw_text, max_results)
+                if not results:
+                    ia_url = self._validate_url("https://api.duckduckgo.com/", allowed_domains=settings.WEB_ALLOWED_DOMAINS)
+                    ia_resp = client.get(
+                        ia_url,
+                        params={"q": query, "format": "json", "no_html": "1"},
+                        headers={"User-Agent": settings.WEB_USER_AGENT, "Accept": "application/json"},
+                    )
+                    ia_resp.raise_for_status()
+                    ia_payload = json.loads(self._response_bytes(ia_resp))
+                    results = self._normalise_results(ia_payload, query, max_results)
+            else:
+                endpoint = self._validate_url(endpoint, allowed_domains=settings.WEB_ALLOWED_DOMAINS)
+                is_brave = provider == "brave" or "api.search.brave.com" in endpoint
+                params = {"q": query, "count": max_results} if is_brave else {"q": query, "count": max_results, "format": "json"}
+                headers = {"User-Agent": settings.WEB_USER_AGENT, "Accept": "application/json"}
+                if settings.WEB_SEARCH_API_KEY:
+                    if is_brave:
+                        headers["X-Subscription-Token"] = settings.WEB_SEARCH_API_KEY
+                    else:
+                        headers["Authorization"] = f"Bearer {settings.WEB_SEARCH_API_KEY}"
+                response = client.get(endpoint, params=params, headers=headers)
+                response.raise_for_status()
+                payload = json.loads(self._response_bytes(response))
+                results = self._normalise_results(payload, query, max_results)
         except (httpx.HTTPError, json.JSONDecodeError) as exc:
             raise WebToolError("Web search provider request failed") from exc
         finally:
             if close:
                 client.close()
-        results = self._normalise_results(payload, query, max_results)
         if domains:
             allowed_domains = [domain.lower().lstrip(".") for domain in domains]
             results = [item for item in results if item["source"] and any(item["source"] == domain or item["source"].endswith(f".{domain}") for domain in allowed_domains)]
