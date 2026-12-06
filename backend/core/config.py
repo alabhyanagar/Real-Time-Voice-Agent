@@ -102,6 +102,7 @@ class Settings(BaseSettings):
     TOOL_EXECUTION_TIMEOUT_SECONDS: float = 15.0
     MAX_TOOL_CALLS_PER_TURN: int = 4
     TOOLS_ENABLED: bool = False
+    TOOL_GROUPS: List[str] = Field(default_factory=lambda: ["safe", "web", "workspace", "google"])
     WORKSPACE_ROOTS: List[str] = Field(default_factory=list)
     WORKSPACE_MAX_LIST_RESULTS: int = 100
     WORKSPACE_MAX_SEARCH_FILE_BYTES: int = 1_000_000

@@ -19,7 +19,7 @@ class LLMService:
     def __init__(self, on_tool_event=None):
         self.model = build_provider(settings)
         self.on_tool_event = on_tool_event
-        self.tool_registry = ToolRegistry()
+        self.tool_registry = ToolRegistry(groups=settings.TOOL_GROUPS)
         self.tools_enabled = False
         self.graph = VoiceAgentGraph(self.model)
         if settings.TOOLS_ENABLED and self.model is not None:

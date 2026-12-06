@@ -121,7 +121,7 @@ class ToolExecutor:
         except asyncio.CancelledError:
             await self._audit(request, context, "cancelled", duration_ms=int((time.monotonic() - started) * 1000))
             raise
-        except TimeoutError:
+        except (TimeoutError, asyncio.TimeoutError):
             audit = await self._audit(request, context, "failed", detail="Tool timed out", duration_ms=int((time.monotonic() - started) * 1000))
             await self._emit({"tool_name": request.tool_name, "call_id": request.call_id, "status": "failed", "detail": "Tool timed out"})
             return ToolResult(tool_name=request.tool_name, call_id=request.call_id, status="failed", error_code="TOOL_TIMEOUT", error_message="Tool timed out", retryable=True, audit_id=audit.audit_id)

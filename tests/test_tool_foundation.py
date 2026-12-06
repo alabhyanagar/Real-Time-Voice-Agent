@@ -146,3 +146,13 @@ def test_declined_confirmation_is_audited_and_never_executes_tool():
         assert audit.records[-1].status == "cancelled"
 
     asyncio.run(run())
+
+
+def test_registry_filters_by_tool_groups():
+    registry = ToolRegistry(groups=("safe", "web"))
+    names = {definition.tool.name for definition in registry.definitions}
+    assert "calculate" in names
+    assert "get_current_time" in names
+    assert "web_search" in names
+    assert "device_command_execute" not in names
+    assert "sms_send" not in names

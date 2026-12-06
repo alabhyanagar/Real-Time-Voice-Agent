@@ -2,15 +2,47 @@
 from typing import Annotated, Awaitable, Callable, TypedDict, Sequence
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import BaseMessage, ToolMessage
+from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.errors import GraphInterrupt
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import tools_condition
-from langgraph.types import Command, interrupt
+from langgraph.types import Command, Interrupt, _interrupt_id
+from langgraph._internal._constants import (
+    CONFIG_KEY_CHECKPOINT_NS,
+    CONFIG_KEY_SCRATCHPAD,
+    CONFIG_KEY_SEND,
+    RESUME,
+)
 from backend.tools.executor import ToolExecutor
 from backend.tools.registry import ToolDefinition, ToolRegistry
 from backend.tools.schemas import ToolCallRequest, ToolContext
+
+
+def _interrupt_with_config(value: object, config: RunnableConfig):
+    """Python 3.10-safe LangGraph interrupt that reads config directly."""
+    conf = config["configurable"]
+    scratchpad = conf[CONFIG_KEY_SCRATCHPAD]
+    idx = scratchpad.interrupt_counter()
+    if scratchpad.resume and idx < len(scratchpad.resume):
+        resume_value = scratchpad.resume[idx]
+        conf[CONFIG_KEY_SEND]([(RESUME, scratchpad.resume[: idx + 1])])
+        return resume_value
+    null_resume = scratchpad.get_null_resume(True)
+    if null_resume is not None:
+        scratchpad.resume.append(null_resume)
+        conf[CONFIG_KEY_SEND]([(RESUME, scratchpad.resume)])
+        return null_resume
+    raise GraphInterrupt(
+        (
+            Interrupt(
+                value=value,
+                id=_interrupt_id(conf[CONFIG_KEY_CHECKPOINT_NS], len(scratchpad.resume)),
+            ),
+        )
+    )
 
 class VoiceAgentState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
@@ -60,7 +92,7 @@ class VoiceAgentGraph:
         if self.on_tool_event is not None:
             await self.on_tool_event(payload)
 
-    async def _run_tools(self, state: VoiceAgentState) -> dict[str, list[BaseMessage]]:
+    async def _run_tools(self, state: VoiceAgentState, config: RunnableConfig) -> dict[str, list[BaseMessage]]:
         """Execute model-selected tools with policy, timeout, and status hooks."""
         last_message = state["messages"][-1]
         tool_messages: list[BaseMessage] = []
@@ -90,13 +122,13 @@ class VoiceAgentGraph:
                     self._tool_calls += 1
                     content = str(result.output)
                 elif result.status == "confirmation_required":
-                    decision = interrupt({
+                    decision = _interrupt_with_config({
                         "kind": "tool_confirmation",
                         "confirmation_id": result.confirmation_id,
                         "tool_name": name,
                         "call_id": call_id,
                         "prompt": result.error_message or "User confirmation is required before this tool can run.",
-                    })
+                    }, config)
                     if not isinstance(decision, dict) or decision.get("confirmation_id") != result.confirmation_id:
                         resumed = await self.executor.reject_confirmation(result.confirmation_id or "", context)
                     elif decision.get("approved") is True:
