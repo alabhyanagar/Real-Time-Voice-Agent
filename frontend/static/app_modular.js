@@ -17,6 +17,14 @@ const citationLog = $('citation-log');
 const errorBanner = $('error-banner');
 const privacyIndicator = $('privacy-indicator');
 const liveAnnouncement = $('live-announcement');
+const capabilitiesStrip = $('capabilities-strip');
+const activeToolsCount = $('active-tools-count');
+const textPromptForm = $('text-prompt-form');
+const textPromptInput = $('text-prompt-input');
+const ragFileInput = $('rag-file-input');
+const ragUploadBtn = $('rag-upload-btn');
+const ragDocList = $('rag-doc-list');
+const ragStatus = $('rag-status');
 const telemetry = new TelemetryPanel($('telemetry-values'));
 const state = new SessionState();
 const audio = new AudioClient({ onFrame: sendAudioFrame, onSpeaking: () => setVisualState('speaking') });
@@ -27,8 +35,12 @@ let reconnectTimer = null;
 let reconnectAttempt = 0;
 let currentTranscript = null;
 let currentResponse = null;
+let pendingTextQueue = [];
+let toolCallCounter = 0;
+const uploadedDocs = [];
 
-toggleButton.addEventListener('click', () => state.connected ? disconnect(true) : connect());
+toggleButton?.addEventListener('click', () => (state.connected ? disconnect(true) : connect({ withMic: true })));
+
 muteButton?.addEventListener('click', () => {
     const muted = muteButton.getAttribute('aria-pressed') !== 'true';
     audio.setMuted(muted);
@@ -36,10 +48,42 @@ muteButton?.addEventListener('click', () => {
     muteButton.textContent = muted ? 'Unmute microphone' : 'Mute microphone';
     privacyIndicator.textContent = muted ? 'Microphone muted' : 'Microphone active • audio streams to the assistant';
 });
+
 deviceSelect?.addEventListener('change', async () => {
     if (!state.connected) return;
-    try { await audio.start(deviceSelect.value); } catch (error) { showError(`Could not switch microphone: ${error.message}`); }
+    try {
+        await audio.start(deviceSelect.value);
+    } catch (error) {
+        showError(`Could not switch microphone: ${error.message}`);
+    }
 });
+
+textPromptForm?.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const text = (textPromptInput?.value || '').trim();
+    if (!text) return;
+    textPromptInput.value = '';
+    await sendTextPrompt(text);
+});
+
+document.querySelectorAll('[data-demo-prompt]').forEach((button) => {
+    button.addEventListener('click', async () => {
+        const prompt = button.getAttribute('data-demo-prompt');
+        if (prompt) await sendTextPrompt(prompt);
+    });
+});
+
+async function sendTextPrompt(text) {
+    clearError();
+    await audio.ensurePlayback();
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+        pendingTextQueue.push(text);
+        await connect({ withMic: false });
+        return;
+    }
+    renderTranscript(text, true);
+    send('user_text', { text });
+}
 
 async function populateDevices() {
     if (!deviceSelect) return;
@@ -53,42 +97,72 @@ async function populateDevices() {
     });
 }
 
-async function connect() {
+async function connect({ withMic = true } = {}) {
+    if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
+        return;
+    }
     state.intentionalStop = false;
     clearError();
     setStatus('Connecting…', 'connecting');
+    let micActive = false;
     try {
-        await audio.start(deviceSelect?.value || '');
-        await populateDevices();
+        if (withMic) {
+            try {
+                await audio.start(deviceSelect?.value || '');
+                await populateDevices();
+                micActive = true;
+            } catch (micErr) {
+                await audio.ensurePlayback();
+                showError(`Microphone unavailable (${micErr.message}); connected in text + audio playback mode.`);
+            }
+        } else {
+            await audio.ensurePlayback();
+        }
         const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws';
+        const host = window.location.host || 'localhost:8000';
         const query = state.reconnectId ? `?session_id=${encodeURIComponent(state.reconnectId)}` : '';
-        socket = new WebSocket(`${scheme}://${window.location.hostname || 'localhost'}:8000/api/v1/ws/audio${query}`);
+        socket = new WebSocket(`${scheme}://${host}/api/v1/ws/audio${query}`);
         socket.binaryType = 'arraybuffer';
         socket.onopen = () => {
             state.connected = true;
             reconnectAttempt = 0;
             setStatus('Connected', 'connected');
-            toggleButton.textContent = 'End session';
-            toggleButton.classList.add('bg-rose-600');
+            toggleButton.textContent = 'End Session';
+            toggleButton.classList.remove('bg-cyan-500', 'hover:bg-cyan-400', 'text-slate-950');
+            toggleButton.classList.add('bg-rose-600', 'hover:bg-rose-500', 'text-white');
             liveAnnouncement.textContent = 'Voice session connected';
-            privacyIndicator.textContent = 'Microphone active • audio streams to the assistant';
+            privacyIndicator.textContent = micActive
+                ? 'Microphone active • audio streams to the assistant'
+                : 'Text + speaker mode • mic inactive';
         };
         socket.onmessage = (event) => {
-            if (typeof event.data !== 'string') { audio.enqueue(event.data); return; }
-            try { handleServerMessage(JSON.parse(event.data)); }
-            catch (error) { showError(`Invalid server message: ${error.message}`); }
+            if (typeof event.data !== 'string') {
+                audio.enqueue(event.data);
+                return;
+            }
+            try {
+                handleServerMessage(JSON.parse(event.data));
+            } catch (error) {
+                showError(`Invalid server message: ${error.message}`);
+            }
         };
-        socket.onerror = () => showError('The voice connection encountered an error.');
+        socket.onerror = () => showError('The voice connection encountered a network error.');
         socket.onclose = () => {
             state.connected = false;
             audio.stop();
             privacyIndicator.textContent = 'Microphone inactive';
-            if (!state.intentionalStop) scheduleReconnect();
-            else setStatus('Disconnected', 'disconnected');
+            toggleButton.textContent = 'Start Session';
+            toggleButton.classList.remove('bg-rose-600', 'hover:bg-rose-500', 'text-white');
+            toggleButton.classList.add('bg-cyan-500', 'hover:bg-cyan-400', 'text-slate-950');
+            if (!state.intentionalStop) {
+                scheduleReconnect();
+            } else {
+                setStatus('Disconnected', 'disconnected');
+            }
         };
     } catch (error) {
         audio.stop();
-        showError(`Could not start the microphone: ${error.message}`);
+        showError(`Could not connect: ${error.message}`);
         scheduleReconnect();
     }
 }
@@ -97,20 +171,28 @@ function scheduleReconnect() {
     if (state.intentionalStop || reconnectTimer) return;
     const delay = Math.min(30_000, 1_000 * (2 ** reconnectAttempt++));
     setStatus(`Reconnecting in ${Math.ceil(delay / 1000)}s…`, 'connecting');
-    reconnectTimer = setTimeout(() => { reconnectTimer = null; connect(); }, delay);
+    reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        connect({ withMic: false });
+    }, delay);
 }
 
 function disconnect(intentional = false) {
     state.intentionalStop = intentional;
-    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+    }
     socket?.close();
     socket = null;
     state.connected = false;
+    pendingTextQueue = [];
     audio.stop();
     setStatus('Disconnected', 'disconnected');
     setVisualState('idle');
-    toggleButton.textContent = 'Start session';
-    toggleButton.classList.remove('bg-rose-600');
+    toggleButton.textContent = 'Start Session';
+    toggleButton.classList.remove('bg-rose-600', 'hover:bg-rose-500', 'text-white');
+    toggleButton.classList.add('bg-cyan-500', 'hover:bg-cyan-400', 'text-slate-950');
 }
 
 function sendAudioFrame(buffer, frameIndex) {
@@ -131,20 +213,51 @@ function handleServerMessage(data) {
         state.saveServerSession(data.session_id);
         send('hello', { client_name: 'web', client_version: '2.0.0', resume_token: state.reconnectId || undefined });
         send('audio_format', { format: data.audio_format });
+        while (pendingTextQueue.length > 0) {
+            const queued = pendingTextQueue.shift();
+            renderTranscript(queued, true);
+            send('user_text', { text: queued });
+        }
         return;
     }
     if (protocol && !protocol.accepts(data)) return;
-    if (data.type === 'state') { state.setState(data.state); setVisualState(data.state); return; }
-    if (data.type === 'transcript') { renderTranscript(data.text, data.is_final); return; }
-    if (data.type === 'response_text_delta') { renderResponse(data.text, data.is_final); return; }
-    if (data.type === 'audio_flush') { protocol?.generationChanged(data.generation_id); audio.flush(); setVisualState('interrupted'); return; }
-    if (data.type === 'tool_status') { renderToolStatus(data); return; }
-    if (data.type === 'tool_confirmation') { showConfirmation(data); return; }
-    if (data.type === 'ui_card' && data.card_type === 'citations') { renderCitations(data.payload?.citations || []); return; }
-    if (data.type === 'telemetry') { telemetry.update(data.measurements); return; }
+    if (data.type === 'state') {
+        state.setState(data.state);
+        setVisualState(data.state);
+        return;
+    }
+    if (data.type === 'transcript') {
+        renderTranscript(data.text, data.is_final);
+        return;
+    }
+    if (data.type === 'response_text_delta') {
+        renderResponse(data.text, data.is_final);
+        return;
+    }
+    if (data.type === 'audio_flush') {
+        protocol?.generationChanged(data.generation_id);
+        audio.flush();
+        setVisualState('interrupted');
+        return;
+    }
+    if (data.type === 'tool_status') {
+        renderToolStatus(data);
+        return;
+    }
+    if (data.type === 'tool_confirmation') {
+        showConfirmation(data);
+        return;
+    }
+    if (data.type === 'ui_card' && data.card_type === 'citations') {
+        renderCitations(data.payload?.citations || []);
+        return;
+    }
+    if (data.type === 'telemetry') {
+        telemetry.update(data.measurements);
+        return;
+    }
     if (data.type === 'error') {
         showError(data.message || 'The server reported an error.');
-        if (data.retryable) scheduleReconnect();
     }
 }
 
@@ -155,43 +268,78 @@ function setStatus(text, kind) {
 
 function setVisualState(value) {
     const normalized = String(value || 'idle').toLowerCase();
-    const labels = { idle: 'Idle', listening: 'Listening', processing: 'Processing', speaking: 'Speaking', cancelling: 'Cancelling', interrupted: 'Interrupted', error: 'Error' };
+    const labels = {
+        idle: 'Idle',
+        listening: 'Listening',
+        processing: 'Processing',
+        speaking: 'Speaking',
+        cancelling: 'Cancelling',
+        interrupted: 'Interrupted',
+        error: 'Error',
+    };
     agentState.textContent = labels[normalized] || normalized;
     liveAnnouncement.textContent = `Assistant state: ${labels[normalized] || normalized}`;
     glow.className = 'absolute inset-0 rounded-full transition-all duration-300';
-    const colors = { listening: ['bg-cyan-500/20', 'opacity-100', 'animate-pulse'], processing: ['bg-amber-500/20', 'opacity-100', 'animate-ping'], speaking: ['bg-emerald-500/25', 'opacity-100', 'animate-pulse'], interrupted: ['bg-rose-500/30', 'opacity-100'] };
+    const colors = {
+        listening: ['bg-cyan-500/20', 'opacity-100', 'animate-pulse'],
+        processing: ['bg-amber-500/25', 'opacity-100', 'animate-ping'],
+        speaking: ['bg-emerald-500/25', 'opacity-100', 'animate-pulse'],
+        interrupted: ['bg-rose-500/30', 'opacity-100'],
+    };
     glow.classList.add(...(colors[normalized] || ['opacity-0']));
 }
 
-function clearPlaceholder() { transcriptLog.querySelector('p.italic')?.remove(); }
+function clearPlaceholder() {
+    transcriptLog.querySelector('p.italic')?.remove();
+}
+
 function renderTranscript(text, final) {
     clearPlaceholder();
-    currentTranscript ||= Object.assign(document.createElement('p'), { className: 'text-slate-200' });
+    currentTranscript ||= Object.assign(document.createElement('p'), { className: 'text-slate-200 bg-slate-800/50 rounded-lg px-3 py-1.5' });
     if (!currentTranscript.parentNode) transcriptLog.appendChild(currentTranscript);
     currentTranscript.textContent = `You: ${text}`;
-    if (final) { currentTranscript.className = 'text-slate-300'; currentTranscript = null; }
+    if (final) {
+        currentTranscript.className = 'text-slate-200 bg-slate-800/60 rounded-lg px-3 py-1.5';
+        currentTranscript = null;
+    }
     transcriptLog.scrollTop = transcriptLog.scrollHeight;
 }
+
 function renderResponse(text, final) {
     clearPlaceholder();
-    currentResponse ||= Object.assign(document.createElement('p'), { className: 'text-cyan-400 font-medium pl-2 border-l-2 border-cyan-500/50' });
+    currentResponse ||= Object.assign(document.createElement('p'), { className: 'text-cyan-300 font-medium pl-3 border-l-2 border-cyan-500/60 py-1' });
     if (!currentResponse.parentNode) transcriptLog.appendChild(currentResponse);
     currentResponse.dataset.text = final ? text : `${currentResponse.dataset.text || ''}${text}`;
     currentResponse.textContent = `Agent: ${currentResponse.dataset.text}`;
     if (final) currentResponse = null;
     transcriptLog.scrollTop = transcriptLog.scrollHeight;
 }
+
 function renderToolStatus(data) {
     if (!toolLog) return;
-    const item = document.getElementById(`tool-${data.tool_name}`) || Object.assign(document.createElement('div'), { id: `tool-${data.tool_name}`, className: 'text-xs text-amber-200' });
-    item.textContent = `${data.tool_name}: ${data.status}${data.detail ? ` — ${data.detail}` : ''}`;
-    if (!item.parentNode) toolLog.appendChild(item);
+    toolLog.querySelector('p.italic')?.remove();
+    const badgeColor = data.status === 'completed'
+        ? 'text-emerald-300 border-emerald-800/60 bg-emerald-950/40'
+        : data.status === 'failed'
+            ? 'text-rose-300 border-rose-800/60 bg-rose-950/40'
+            : 'text-amber-200 border-amber-800/60 bg-amber-950/30';
+    const key = `tool-row-${data.turn_id || 't'}-${data.tool_name}`;
+    let item = document.getElementById(key);
+    if (!item) {
+        toolCallCounter += 1;
+        item = document.createElement('div');
+        item.id = key;
+        toolLog.prepend(item);
+    }
+    item.className = `px-2.5 py-1.5 rounded-lg border text-xs ${badgeColor}`;
+    item.textContent = `${data.tool_name} • ${data.status}${data.detail ? ` — ${data.detail}` : ''}`;
 }
+
 function renderCitations(citations) {
     if (!citationLog) return;
     citationLog.replaceChildren(...citations.map((citation) => {
         const item = document.createElement('div');
-        item.className = 'p-2 rounded bg-slate-800/60 border border-slate-700/60 text-xs mb-1.5';
+        item.className = 'p-2 rounded-lg bg-slate-800/60 border border-slate-700/60 text-xs';
         if (citation.url) {
             const link = document.createElement('a');
             link.href = citation.url;
@@ -202,7 +350,7 @@ function renderCitations(citations) {
             item.appendChild(link);
             if (citation.snippet) {
                 const snip = document.createElement('div');
-                snip.className = 'text-slate-400 text-xs mt-1 line-clamp-2';
+                snip.className = 'text-slate-400 text-[11px] mt-1 line-clamp-2';
                 snip.textContent = citation.snippet;
                 item.appendChild(snip);
             }
@@ -212,6 +360,7 @@ function renderCitations(citations) {
         return item;
     }));
 }
+
 const confirmationModal = document.getElementById('confirmation-modal');
 const confirmationPrompt = document.getElementById('confirmation-prompt');
 const confirmationTool = document.getElementById('confirmation-tool');
@@ -227,36 +376,113 @@ function showConfirmation(data) {
     if (confirmationPrompt) confirmationPrompt.textContent = data.prompt || 'Please confirm execution of this action.';
     if (confirmationTool) confirmationTool.textContent = data.tool_name || 'external action';
     confirmationModal.hidden = false;
+    confirmApproveBtn?.focus();
+
+    const onKeyDown = (event) => {
+        if (event.key === 'Escape') {
+            reject();
+        }
+    };
 
     const cleanup = () => {
         confirmationModal.hidden = true;
         if (confirmApproveBtn) confirmApproveBtn.onclick = null;
         if (confirmRejectBtn) confirmRejectBtn.onclick = null;
+        window.removeEventListener('keydown', onKeyDown);
     };
 
-    if (confirmApproveBtn) {
-        confirmApproveBtn.onclick = () => {
-            cleanup();
-            send('tool_confirmation_response', { confirmation_id: data.confirmation_id, approved: true });
-        };
-    }
+    const approve = () => {
+        cleanup();
+        send('tool_confirmation_response', { confirmation_id: data.confirmation_id, approved: true });
+    };
 
-    if (confirmRejectBtn) {
-        confirmRejectBtn.onclick = () => {
-            cleanup();
-            send('tool_confirmation_response', { confirmation_id: data.confirmation_id, approved: false });
-        };
+    const reject = () => {
+        cleanup();
+        send('tool_confirmation_response', { confirmation_id: data.confirmation_id, approved: false });
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    if (confirmApproveBtn) confirmApproveBtn.onclick = approve;
+    if (confirmRejectBtn) confirmRejectBtn.onclick = reject;
+}
+
+function showError(message) {
+    errorBanner.textContent = message;
+    errorBanner.hidden = false;
+    setVisualState('error');
+    liveAnnouncement.textContent = message;
+}
+
+function clearError() {
+    errorBanner.hidden = true;
+    errorBanner.textContent = '';
+    telemetry.reset();
+}
+
+// Capabilities & Google Workspace status
+async function loadCapabilities() {
+    try {
+        const resp = await fetch('/api/v1/capabilities');
+        if (!resp.ok) return;
+        const cap = await resp.json();
+        if (capabilitiesStrip) {
+            const pills = [
+                `LLM: ${cap.llm_model || cap.llm_provider}`,
+                `Tools: ${cap.tools_enabled ? `${cap.active_tools.length} active` : 'off'}`,
+                `Search: ${cap.web_search_mode === 'brave' ? 'Brave' : 'DuckDuckGo'}`,
+            ];
+            capabilitiesStrip.replaceChildren(...pills.map((label) => {
+                const span = document.createElement('span');
+                span.className = 'px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-300';
+                span.textContent = label;
+                return span;
+            }));
+        }
+        if (activeToolsCount) {
+            activeToolsCount.textContent = cap.tools_enabled ? `${cap.active_tools.length} tools ready` : 'Tools disabled';
+        }
+    } catch (_) {
+        // Non-fatal in offline UI tests
     }
 }
-function showError(message) { errorBanner.textContent = message; errorBanner.hidden = false; setVisualState('error'); liveAnnouncement.textContent = message; }
-function clearError() { errorBanner.hidden = true; errorBanner.textContent = ''; telemetry.reset(); }
 
-// Google Workspace and Data Controls
 const googleConnectBtn = document.getElementById('google-connect-btn');
 const googleDisconnectBtn = document.getElementById('google-disconnect-btn');
 const googleStatusText = document.getElementById('google-status');
 const exportTranscriptBtn = document.getElementById('export-transcript-btn');
 const deleteDataBtn = document.getElementById('delete-data-btn');
+
+async function refreshGoogleStatus() {
+    if (!googleStatusText) return;
+    try {
+        const resp = await fetch('/api/v1/oauth/google/status');
+        if (!resp.ok) return;
+        const data = await resp.json();
+        if (!data.configured) {
+            googleStatusText.textContent = 'Status: OAuth client not configured in .env';
+            if (googleConnectBtn) {
+                googleConnectBtn.disabled = true;
+                googleConnectBtn.classList.add('opacity-50', 'cursor-not-allowed');
+            }
+            return;
+        }
+        if (googleConnectBtn) {
+            googleConnectBtn.disabled = false;
+            googleConnectBtn.classList.remove('opacity-50', 'cursor-not-allowed');
+        }
+        googleStatusText.textContent = data.connected
+            ? `Status: Connected (${data.scopes.length} scopes)`
+            : 'Status: Ready to connect for Gmail & Calendar';
+    } catch (_) {
+        // Ignore network errors on init
+    }
+}
+
+window.addEventListener('message', (event) => {
+    if (event.origin === window.location.origin && event.data?.type === 'google_oauth_connected') {
+        refreshGoogleStatus();
+    }
+});
 
 if (googleConnectBtn) {
     googleConnectBtn.addEventListener('click', () => {
@@ -264,9 +490,9 @@ if (googleConnectBtn) {
             'https://www.googleapis.com/auth/gmail.readonly',
             'https://www.googleapis.com/auth/calendar.readonly',
             'https://www.googleapis.com/auth/calendar.events',
-            'https://www.googleapis.com/auth/gmail.send'
+            'https://www.googleapis.com/auth/gmail.send',
         ].join(' ');
-        window.open(`/api/v1/oauth/google/start?scopes=${encodeURIComponent(scopes)}`, '_blank');
+        window.open(`/api/v1/oauth/google/start?scopes=${encodeURIComponent(scopes)}&redirect=true`, '_blank', 'width=520,height=680');
     });
 }
 
@@ -283,16 +509,74 @@ if (googleDisconnectBtn) {
     });
 }
 
+// RAG document upload & delete
+function renderRagDocs() {
+    if (!ragDocList) return;
+    if (uploadedDocs.length === 0) {
+        ragDocList.innerHTML = '<p class="text-slate-500 italic">Upload a .txt, .md, or .json document to ask grounded questions.</p>';
+        return;
+    }
+    ragDocList.replaceChildren(...uploadedDocs.map((doc) => {
+        const row = document.createElement('div');
+        row.className = 'flex items-center justify-between bg-slate-800/70 border border-slate-700/70 rounded-lg px-2.5 py-1';
+        const label = document.createElement('span');
+        label.className = 'truncate text-slate-200';
+        label.textContent = `${doc.filename} (${doc.chunks_added} chunks)`;
+        const del = document.createElement('button');
+        del.type = 'button';
+        del.className = 'text-rose-300 hover:text-rose-200 ml-2 shrink-0';
+        del.textContent = 'Remove';
+        del.onclick = async () => {
+            await fetch(`/api/v1/rag/documents/${encodeURIComponent(doc.source_id)}`, { method: 'DELETE' });
+            const idx = uploadedDocs.findIndex((d) => d.source_id === doc.source_id);
+            if (idx >= 0) uploadedDocs.splice(idx, 1);
+            renderRagDocs();
+        };
+        row.append(label, del);
+        return row;
+    }));
+}
+
+if (ragUploadBtn) {
+    ragUploadBtn.addEventListener('click', async () => {
+        const file = ragFileInput?.files?.[0];
+        if (!file) {
+            if (ragStatus) ragStatus.textContent = 'Pick a file first';
+            return;
+        }
+        try {
+            if (ragStatus) ragStatus.textContent = 'Indexing…';
+            const text = await file.text();
+            const resp = await fetch('/api/v1/rag/documents', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ filename: file.name, text }),
+            });
+            if (!resp.ok) {
+                const err = await resp.json().catch(() => ({}));
+                throw new Error(err.detail || 'Upload failed');
+            }
+            const data = await resp.json();
+            uploadedDocs.push({ filename: file.name, source_id: data.source_id, chunks_added: data.chunks_added || 1 });
+            renderRagDocs();
+            if (ragFileInput) ragFileInput.value = '';
+            if (ragStatus) ragStatus.textContent = 'Indexed';
+        } catch (err) {
+            if (ragStatus) ragStatus.textContent = `Error: ${err.message}`;
+        }
+    });
+}
+
 if (exportTranscriptBtn) {
     exportTranscriptBtn.addEventListener('click', () => {
-        const items = Array.from(transcriptLog?.children || []).map(el => el.textContent.trim()).filter(Boolean);
-        const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify({
+        const items = Array.from(transcriptLog?.children || []).map((el) => el.textContent.trim()).filter(Boolean);
+        const dataStr = 'data:text/json;charset=utf-8,' + encodeURIComponent(JSON.stringify({
             exported_at: new Date().toISOString(),
-            transcript: items
+            transcript: items,
         }, null, 2));
         const downloadAnchor = document.createElement('a');
-        downloadAnchor.setAttribute("href", dataStr);
-        downloadAnchor.setAttribute("download", `transcript-${Date.now()}.json`);
+        downloadAnchor.setAttribute('href', dataStr);
+        downloadAnchor.setAttribute('download', `transcript-${Date.now()}.json`);
         document.body.appendChild(downloadAnchor);
         downloadAnchor.click();
         downloadAnchor.remove();
@@ -305,11 +589,14 @@ if (deleteDataBtn) {
             transcriptLog.innerHTML = '<p class="text-slate-500 italic">Conversation cleared.</p>';
         }
         if (citationLog) citationLog.innerHTML = '';
-        if (toolLog) toolLog.innerHTML = '';
+        if (toolLog) toolLog.innerHTML = '<p class="text-slate-500 italic">No tools invoked yet.</p>';
         try {
             await fetch('/api/v1/memory/forget', { method: 'POST' });
-        } catch (e) {
+        } catch (_) {
             // Ignore if memory endpoint differs
         }
     });
 }
+
+loadCapabilities();
+refreshGoogleStatus();

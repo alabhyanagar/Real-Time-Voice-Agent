@@ -13,8 +13,22 @@ export class AudioClient {
     }
 
     async devices() {
+        if (!navigator.mediaDevices?.enumerateDevices) return [];
         const devices = await navigator.mediaDevices.enumerateDevices();
         return devices.filter((device) => device.kind === 'audioinput');
+    }
+
+    async ensurePlayback() {
+        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+        if (!this.context) {
+            this.context = new AudioContextClass({ sampleRate: 16000 });
+        }
+        if (this.context.state === 'suspended') {
+            await this.context.resume();
+        }
+        if (!this.playback && window.VoicePlaybackQueue) {
+            this.playback = new window.VoicePlaybackQueue(this.context, 16000);
+        }
     }
 
     async start(deviceId = '') {
@@ -30,9 +44,7 @@ export class AudioClient {
                 ...(this.deviceId ? { deviceId: { exact: this.deviceId } } : {}),
             },
         });
-        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-        this.context = new AudioContextClass({ sampleRate: 16000 });
-        this.playback = new window.VoicePlaybackQueue(this.context, 16000);
+        await this.ensurePlayback();
         this.source = this.context.createMediaStreamSource(this.stream);
         await this.context.audioWorklet.addModule('/static/audio-worklet.js');
         this.processor = new AudioWorkletNode(this.context, 'voice-capture-processor', {

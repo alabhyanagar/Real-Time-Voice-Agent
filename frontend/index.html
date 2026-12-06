@@ -9,110 +9,170 @@
     <script src="https://cdn.tailwindcss.com"></script>
 </head>
 
-<body class="bg-slate-950 text-slate-100 min-h-screen flex flex-col items-center justify-between p-6">
+<body class="bg-slate-950 text-slate-100 min-h-screen flex flex-col items-center justify-between p-4 md:p-6">
 
     <!-- Header -->
-    <header class="w-full max-w-4xl flex items-center justify-between border-b border-slate-800 pb-4">
-        <h1 class="text-xl font-bold tracking-wide text-cyan-400">Voice Agent <span
-                class="text-xs px-2 py-0.5 bg-cyan-950 text-cyan-300 rounded-full border border-cyan-800">Cascade
-                Pipeline</span></h1>
-        <div id="connection-status" class="flex items-center space-x-2 text-sm">
-            <span class="w-3 h-3 rounded-full bg-red-500 animate-pulse" id="status-dot"></span>
-            <span id="status-text" class="text-slate-400">Disconnected</span>
+    <header class="w-full max-w-5xl flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-4">
+        <div class="flex items-center space-x-3">
+            <h1 class="text-xl font-bold tracking-wide text-cyan-400">Voice Agent
+                <span class="text-xs px-2 py-0.5 bg-cyan-950 text-cyan-300 rounded-full border border-cyan-800">Cascade Pipeline</span>
+            </h1>
+            <div id="capabilities-strip" class="hidden sm:flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
+                <span class="px-2 py-0.5 rounded bg-slate-900 border border-slate-800">Loading capabilities…</span>
+            </div>
         </div>
-        <div id="privacy-indicator" class="text-xs text-slate-500" aria-label="Microphone privacy status">Microphone
-            inactive</div>
+        <div class="flex items-center space-x-4">
+            <div id="privacy-indicator" class="text-xs text-slate-500" aria-label="Microphone privacy status">Microphone inactive</div>
+            <div id="connection-status" class="flex items-center space-x-2 text-sm">
+                <span class="w-3 h-3 rounded-full bg-red-500 animate-pulse" id="status-dot"></span>
+                <span id="status-text" class="text-slate-400">Disconnected</span>
+            </div>
+        </div>
     </header>
 
     <!-- Main Container -->
-    <main class="w-full max-w-2xl flex flex-col items-center space-y-6 my-auto py-8">
+    <main class="w-full max-w-5xl grid lg:grid-cols-12 gap-5 my-6">
 
-        <!-- Agent Visualizer / State Box -->
-        <div
-            class="relative w-48 h-48 rounded-full bg-slate-900 border-2 border-slate-800 flex items-center justify-center shadow-2xl overflow-hidden">
-            <div id="glow-effect"
-                class="absolute inset-0 bg-cyan-500/10 rounded-full transition-all duration-300 opacity-0"></div>
-            <div class="text-center z-10">
-                <p id="agent-state" class="text-sm font-medium text-slate-400 uppercase tracking-widest">Idle</p>
+        <!-- Left Column: Visualizer, Controls, Conversation & Text Input -->
+        <div class="lg:col-span-7 flex flex-col space-y-4">
+
+            <!-- Visualizer + Primary Session Controls -->
+            <div class="bg-slate-900/70 border border-slate-800 rounded-2xl p-5 flex flex-col sm:flex-row items-center justify-between gap-4 shadow-xl">
+                <div class="flex items-center space-x-5">
+                    <div class="relative w-24 h-24 rounded-full bg-slate-950 border-2 border-slate-800 flex items-center justify-center shadow-2xl overflow-hidden shrink-0">
+                        <div id="glow-effect" class="absolute inset-0 bg-cyan-500/10 rounded-full transition-all duration-300 opacity-0"></div>
+                        <div class="text-center z-10 px-2">
+                            <p id="agent-state" class="text-xs font-semibold text-slate-300 uppercase tracking-widest">Idle</p>
+                        </div>
+                    </div>
+                    <div class="space-y-1">
+                        <h2 class="text-sm font-semibold text-slate-200">Live Voice &amp; Text Assistant</h2>
+                        <p class="text-xs text-slate-400">Speak naturally with instant barge-in, or type a prompt below.</p>
+                        <p id="telemetry-values" class="text-[11px] text-cyan-300/90" aria-live="polite">Waiting for telemetry…</p>
+                    </div>
+                </div>
+                <div class="flex items-center space-x-2 shrink-0">
+                    <button id="toggle-btn" type="button" aria-label="Start voice session"
+                        class="px-5 py-2.5 bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-sm rounded-xl shadow-lg transition-all transform active:scale-95">
+                        Start Session
+                    </button>
+                </div>
+            </div>
+
+            <div id="error-banner" class="w-full bg-rose-950/90 border border-rose-800 text-rose-200 rounded-xl p-3 text-sm" role="alert" hidden></div>
+
+            <!-- Live Conversation Log -->
+            <div class="w-full bg-slate-900/80 border border-slate-800 rounded-2xl p-4 h-72 overflow-y-auto flex flex-col space-y-2 shadow-inner" aria-live="polite">
+                <div class="flex items-center justify-between border-b border-slate-800/80 pb-2 mb-1">
+                    <span class="text-xs font-semibold text-slate-400 uppercase tracking-wider">Live Conversation</span>
+                    <span class="text-[11px] text-slate-500">16 kHz PCM &bull; Silero VAD</span>
+                </div>
+                <div id="transcript-log" class="text-sm text-slate-300 space-y-2.5 flex-1">
+                    <p class="text-slate-500 italic">Click "Start Session" to speak, or type a message below to connect and test tools…</p>
+                </div>
+            </div>
+
+            <!-- Text Fallback Input + Demo Quick Prompts -->
+            <div class="bg-slate-900/80 border border-slate-800 rounded-2xl p-3.5 space-y-2.5">
+                <form id="text-prompt-form" class="flex items-center gap-2">
+                    <input id="text-prompt-input" type="text" autocomplete="off"
+                        placeholder="Type a message or tool command (e.g., What time is it in Tokyo?)…"
+                        class="flex-1 bg-slate-950 border border-slate-700 focus:border-cyan-500 focus:outline-none rounded-xl px-3.5 py-2 text-sm text-slate-100 placeholder-slate-500" />
+                    <button id="text-send-btn" type="submit"
+                        class="px-4 py-2 bg-cyan-600 hover:bg-cyan-500 text-slate-950 font-semibold text-sm rounded-xl transition shrink-0">
+                        Send
+                    </button>
+                </form>
+                <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <span class="text-slate-500 mr-1">Try:</span>
+                    <button type="button" data-demo-prompt="What is the current time in Asia/Kolkata?"
+                        class="px-2.5 py-1 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition">Current Time</button>
+                    <button type="button" data-demo-prompt="Calculate 248 multiplied by 19."
+                        class="px-2.5 py-1 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition">Calculator</button>
+                    <button type="button" data-demo-prompt="Search the web for latest Python 3.13 highlights."
+                        class="px-2.5 py-1 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition">Web Search</button>
+                    <button type="button" data-demo-prompt="List the files in my local workspace and summarize project_overview.md."
+                        class="px-2.5 py-1 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition">Workspace Files</button>
+                </div>
             </div>
         </div>
 
-        <!-- Transcript Display Box -->
-        <div class="w-full bg-slate-900/80 border border-slate-800 rounded-xl p-4 h-40 overflow-y-auto flex flex-col space-y-2 shadow-inner"
-            aria-live="polite">
-            <div class="text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1">Live Conversation Log</div>
-            <div id="transcript-log" class="text-sm text-slate-300 space-y-2">
-                <p class="text-slate-500 italic">Click "Start Session" and speak into your microphone...</p>
-            </div>
-        </div>
+        <!-- Right Column: Tools & Citations, RAG Docs, Audio & Integrations -->
+        <div class="lg:col-span-5 flex flex-col space-y-4">
 
-        <div class="w-full grid md:grid-cols-2 gap-4">
-            <section class="bg-slate-900/80 border border-slate-800 rounded-xl p-4">
-                <h2 class="text-xs font-semibold text-slate-500 uppercase tracking-wider">Assistant controls</h2>
-                <div class="mt-3 flex flex-wrap gap-2 items-center">
-                    <label for="device-select" class="text-xs text-slate-400">Microphone</label>
-                    <select id="device-select" class="bg-slate-800 text-slate-200 text-xs rounded px-2 py-1 max-w-full"
-                        aria-label="Microphone device"></select>
+            <!-- Tools & Citations -->
+            <section class="bg-slate-900/80 border border-slate-800 rounded-2xl p-4" aria-live="polite">
+                <div class="flex items-center justify-between">
+                    <h2 class="text-xs font-semibold text-slate-400 uppercase tracking-wider">Tools &amp; Live Sources</h2>
+                    <span id="active-tools-count" class="text-[11px] text-cyan-400"></span>
+                </div>
+                <div id="tool-log" class="text-xs text-amber-200 mt-2.5 space-y-1.5 max-h-32 overflow-y-auto">
+                    <p class="text-slate-500 italic">No tools invoked yet.</p>
+                </div>
+                <div id="citation-log" class="text-xs text-cyan-300 mt-3 space-y-1.5 max-h-40 overflow-y-auto"></div>
+            </section>
+
+            <!-- Knowledge Base (RAG) -->
+            <section class="bg-slate-900/80 border border-slate-800 rounded-2xl p-4 space-y-2.5">
+                <div class="flex items-center justify-between">
+                    <h2 class="text-xs font-semibold text-slate-400 uppercase tracking-wider">Knowledge Base (RAG)</h2>
+                    <span id="rag-status" class="text-[11px] text-slate-500">Ready</span>
+                </div>
+                <div class="flex items-center gap-2">
+                    <input id="rag-file-input" type="file" accept=".txt,.md,.json,.csv"
+                        class="text-xs text-slate-400 file:mr-2 file:py-1 file:px-2.5 file:rounded-lg file:border-0 file:text-xs file:font-medium file:bg-slate-800 file:text-cyan-300 hover:file:bg-slate-700 flex-1 min-w-0" />
+                    <button id="rag-upload-btn" type="button"
+                        class="text-xs px-3 py-1.5 rounded-lg bg-cyan-700 hover:bg-cyan-600 text-slate-100 font-medium transition shrink-0">Upload</button>
+                </div>
+                <div id="rag-doc-list" class="text-xs text-slate-400 space-y-1 max-h-24 overflow-y-auto">
+                    <p class="text-slate-500 italic">Upload a .txt, .md, or .json document to ask grounded questions.</p>
+                </div>
+            </section>
+
+            <!-- Audio Controls -->
+            <section class="bg-slate-900/80 border border-slate-800 rounded-2xl p-4 space-y-2.5">
+                <h2 class="text-xs font-semibold text-slate-400 uppercase tracking-wider">Audio Controls</h2>
+                <div class="flex flex-wrap gap-2 items-center">
+                    <label for="device-select" class="text-xs text-slate-400">Mic</label>
+                    <select id="device-select" class="bg-slate-800 text-slate-200 text-xs rounded-lg px-2 py-1.5 flex-1 min-w-[140px]" aria-label="Microphone device"></select>
                     <button id="mute-btn" type="button" aria-pressed="false"
-                        class="text-xs px-3 py-1 rounded bg-slate-700 hover:bg-slate-600">Mute microphone</button>
+                        class="text-xs px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 transition">Mute microphone</button>
                 </div>
-                <p class="text-xs text-slate-500 mt-3">Echo cancellation and noise suppression are requested from the
-                    browser.</p>
+                <p class="text-[11px] text-slate-500">Hardware echo cancellation &amp; noise suppression requested from browser.</p>
             </section>
-            <section class="bg-slate-900/80 border border-slate-800 rounded-xl p-4">
-                <h2 class="text-xs font-semibold text-slate-500 uppercase tracking-wider">Latency telemetry</h2>
-                <p id="telemetry-values" class="text-xs text-slate-400 mt-3" aria-live="polite">Waiting for telemetry…
-                </p>
-            </section>
+
+            <!-- Google Workspace & Session Privacy -->
+            <div class="grid sm:grid-cols-2 lg:grid-cols-1 gap-4">
+                <section class="bg-slate-900/80 border border-slate-800 rounded-2xl p-4">
+                    <h2 class="text-xs font-semibold text-slate-400 uppercase tracking-wider">Google Workspace</h2>
+                    <div class="mt-2.5 flex flex-wrap gap-2 items-center">
+                        <button id="google-connect-btn" type="button"
+                            class="text-xs px-3 py-1.5 rounded-lg bg-cyan-700 hover:bg-cyan-600 text-slate-100 font-medium transition">Connect Google</button>
+                        <button id="google-disconnect-btn" type="button"
+                            class="text-xs px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-rose-900 text-rose-300 border border-slate-700 transition">Disconnect</button>
+                    </div>
+                    <p id="google-status" class="text-xs text-slate-500 mt-2">Checking Google Workspace status…</p>
+                </section>
+
+                <section class="bg-slate-900/80 border border-slate-800 rounded-2xl p-4">
+                    <h2 class="text-xs font-semibold text-slate-400 uppercase tracking-wider">Session &amp; Privacy</h2>
+                    <div class="mt-2.5 flex flex-wrap gap-2 items-center">
+                        <button id="export-transcript-btn" type="button"
+                            class="text-xs px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-medium transition">Export Transcript</button>
+                        <button id="delete-data-btn" type="button"
+                            class="text-xs px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-rose-950 text-rose-300 border border-slate-700 font-medium transition">Clear History</button>
+                    </div>
+                    <p class="text-xs text-slate-500 mt-2">Export conversation JSON or purge session memory at any time.</p>
+                </section>
+            </div>
         </div>
-
-        <section class="w-full bg-slate-900/80 border border-slate-800 rounded-xl p-4" aria-live="polite">
-            <h2 class="text-xs font-semibold text-slate-500 uppercase tracking-wider">Tools and sources</h2>
-            <div id="tool-log" class="text-xs text-amber-200 mt-2 space-y-1"></div>
-            <div id="citation-log" class="text-xs text-cyan-300 mt-2 space-y-1"></div>
-        </section>
-
-        <div class="w-full grid md:grid-cols-2 gap-4">
-            <section class="bg-slate-900/80 border border-slate-800 rounded-xl p-4">
-                <h2 class="text-xs font-semibold text-slate-500 uppercase tracking-wider">Google Workspace</h2>
-                <div class="mt-3 flex flex-wrap gap-2 items-center">
-                    <button id="google-connect-btn" type="button"
-                        class="text-xs px-3 py-1.5 rounded bg-cyan-700 hover:bg-cyan-600 text-slate-100 font-medium transition">Connect Google</button>
-                    <button id="google-disconnect-btn" type="button"
-                        class="text-xs px-3 py-1.5 rounded bg-slate-800 hover:bg-rose-900 text-rose-300 border border-slate-700 transition">Disconnect</button>
-                </div>
-                <p id="google-status" class="text-xs text-slate-500 mt-2">Status: Ready to connect for Gmail &amp; Calendar</p>
-            </section>
-            <section class="bg-slate-900/80 border border-slate-800 rounded-xl p-4">
-                <h2 class="text-xs font-semibold text-slate-500 uppercase tracking-wider">Session &amp; Privacy</h2>
-                <div class="mt-3 flex flex-wrap gap-2 items-center">
-                    <button id="export-transcript-btn" type="button"
-                        class="text-xs px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-medium transition">Export Transcript</button>
-                    <button id="delete-data-btn" type="button"
-                        class="text-xs px-3 py-1.5 rounded bg-slate-800 hover:bg-rose-950 text-rose-300 border border-slate-700 font-medium transition">Clear History</button>
-                </div>
-                <p class="text-xs text-slate-500 mt-2">Export your conversation or purge memory at any time.</p>
-            </section>
-        </div>
-
-        <div id="error-banner" class="w-full bg-rose-950 border border-rose-800 text-rose-200 rounded-xl p-3 text-sm"
-            role="alert" hidden></div>
-
-        <!-- Controls -->
-        <div class="flex space-x-4">
-            <button id="toggle-btn" type="button" aria-label="Start voice session"
-                class="px-6 py-3 bg-cyan-600 hover:bg-cyan-500 text-slate-950 font-semibold rounded-xl shadow-lg transition-all transform active:scale-95">
-                Start Session
-            </button>
-        </div>
-
     </main>
 
     <div id="live-announcement" class="sr-only" aria-live="assertive" aria-atomic="true"></div>
 
     <!-- Footer -->
-    <footer class="text-xs text-slate-600 text-center space-y-1">
-        <div>Enterprise Cascade Architecture &bull; Silero VAD + Groq + Brave Search</div>
+    <footer class="text-xs text-slate-600 text-center space-y-1 pb-2">
+        <div>Enterprise Cascade Architecture &bull; Silero VAD + Deepgram + Groq + ElevenLabs</div>
         <div class="space-x-3 text-slate-500">
             <a href="/privacy" target="_blank" class="hover:text-cyan-400 underline">Privacy Policy</a>
             <span>&bull;</span>
