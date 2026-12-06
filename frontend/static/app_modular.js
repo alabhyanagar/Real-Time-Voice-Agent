@@ -374,6 +374,8 @@ function showConfirmation(data) {
     if (confirmationPrompt) confirmationPrompt.textContent = data.prompt || 'Please confirm execution of this action.';
     if (confirmationTool) confirmationTool.textContent = data.tool_name || 'external action';
     confirmationModal.hidden = false;
+    confirmationModal.classList.remove('hidden');
+    confirmationModal.classList.add('flex');
     confirmApproveBtn?.focus();
 
     const onKeyDown = (event) => {
@@ -384,6 +386,8 @@ function showConfirmation(data) {
 
     const cleanup = () => {
         confirmationModal.hidden = true;
+        confirmationModal.classList.add('hidden');
+        confirmationModal.classList.remove('flex');
         if (confirmApproveBtn) confirmApproveBtn.onclick = null;
         if (confirmRejectBtn) confirmRejectBtn.onclick = null;
         window.removeEventListener('keydown', onKeyDown);
