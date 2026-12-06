@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+from html.parser import HTMLParser
 import ipaddress
 import json
 import re
@@ -98,20 +99,73 @@ class WebService:
 
     @staticmethod
     def _parse_duckduckgo_html(raw_html: str, max_results: int) -> list[dict]:
-        """Parse DuckDuckGo HTML search results into normalized citation items."""
-        link_pattern = re.compile(
-            r'<a[^>]*class=["\'][^"\']*result__a[^"\']*["\'][^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
-            re.IGNORECASE | re.DOTALL,
-        )
-        snippet_pattern = re.compile(
-            r'<a[^>]*class=["\'][^"\']*result__snippet[^"\']*["\'][^>]*>(.*?)</a>',
-            re.IGNORECASE | re.DOTALL,
-        )
-        links = list(link_pattern.finditer(raw_html))
-        snippets = [html.unescape(re.sub(r"<[^>]+>", "", m.group(1))).strip() for m in snippet_pattern.finditer(raw_html)]
+        """Parse DuckDuckGo HTML search results per result container to prevent misalignment."""
+        class _DDGParser(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.items: list[dict] = []
+                self.in_result_block = False
+                self.result_div_depth = 0
+                self.current: dict | None = None
+                self.capture_mode: str | None = None
+                self.capture_tag: str | None = None
+                self.capture_buf: list[str] = []
+
+            def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]):
+                attr_map = {k.lower(): (v or "") for k, v in attrs}
+                classes = set(attr_map.get("class", "").split())
+                if tag == "div" and "result" in classes and "results" not in classes and not self.in_result_block:
+                    self.in_result_block = True
+                    self.result_div_depth = 1
+                    self.current = {"href": "", "title": "", "snippet": ""}
+                    return
+                if self.in_result_block and tag == "div":
+                    self.result_div_depth += 1
+                if "result__a" in classes and tag == "a":
+                    if not self.in_result_block:
+                        self.current = {"href": "", "title": "", "snippet": ""}
+                    if self.current is not None:
+                        self.current["href"] = attr_map.get("href", "")
+                        self.capture_mode = "title"
+                        self.capture_tag = tag
+                        self.capture_buf = []
+                elif "result__snippet" in classes and self.current is not None:
+                    self.capture_mode = "snippet"
+                    self.capture_tag = tag
+                    self.capture_buf = []
+
+            def handle_data(self, data: str):
+                if self.capture_mode:
+                    self.capture_buf.append(data)
+
+            def handle_endtag(self, tag: str):
+                if self.capture_mode and tag == self.capture_tag:
+                    text = html.unescape("".join(self.capture_buf)).strip()
+                    if self.current is not None:
+                        self.current[self.capture_mode] = text
+                    self.capture_mode = None
+                    self.capture_tag = None
+                    self.capture_buf = []
+                    if not self.in_result_block and self.current:
+                        self.items.append(self.current)
+                        self.current = None
+                if self.in_result_block and tag == "div":
+                    self.result_div_depth -= 1
+                    if self.result_div_depth <= 0:
+                        self.in_result_block = False
+                        if self.current and self.current.get("href"):
+                            self.items.append(self.current)
+                        self.current = None
+
+        parser = _DDGParser()
+        parser.feed(raw_html)
+        parser.close()
+        if parser.current and parser.current.get("href"):
+            parser.items.append(parser.current)
+
         results: list[dict] = []
-        for idx, match in enumerate(links):
-            href = html.unescape(match.group(1)).strip()
+        for entry in parser.items:
+            href = html.unescape(entry.get("href", "")).strip()
             if href.startswith("//"):
                 href = f"https:{href}"
             parsed_href = urlparse(href)
@@ -121,8 +175,8 @@ class WebService:
                     href = unquote(uddg[0])
             if not href.startswith(("http://", "https://")):
                 continue
-            title = html.unescape(re.sub(r"<[^>]+>", "", match.group(2))).strip() or href
-            snippet = snippets[idx] if idx < len(snippets) else ""
+            title = entry.get("title") or href
+            snippet = entry.get("snippet") or ""
             results.append({
                 "title": title[:300],
                 "url": href,
@@ -223,7 +277,7 @@ class WebService:
             text = re.sub(r"(?is)<(script|style|noscript).*?>.*?</\1>", " ", text)
             text = re.sub(r"(?s)<[^>]+>", " ", text)
             text = html.unescape(re.sub(r"\s+", " ", text)).strip()
-        max_chars = getattr(settings, "WEB_FETCH_MAX_TEXT_CHARS", 4000)
+        max_chars = max(0, int(getattr(settings, "WEB_FETCH_MAX_TEXT_CHARS", 4000)))
         bounded_text = text[: min(settings.WEB_MAX_RESPONSE_BYTES, max_chars)]
         safe_text = f"<<<EXTERNAL_UNTRUSTED_CONTENT source=\"{current}\">>>\n{bounded_text}\n<<<END_EXTERNAL_UNTRUSTED_CONTENT>>>"
         return json.dumps({"url": current, "retrieved_at": datetime.now(timezone.utc).isoformat(), "content_type": content_type, "title": title, "text": safe_text}, separators=(",", ":"))

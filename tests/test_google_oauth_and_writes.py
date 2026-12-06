@@ -51,3 +51,14 @@ def test_write_calls_are_structured_and_scope_checked():
     assert cancelled["cancelled"] is True
     with pytest.raises(GoogleToolError, match="email"):
         service.gmail_send(to="not-an-email", subject="Hello", body="Message")
+
+
+def test_google_oauth_callback_handles_user_denied_error_gracefully():
+    from fastapi.testclient import TestClient
+    from backend.main import app
+
+    with TestClient(app) as client:
+        resp = client.get("/api/v1/oauth/google/callback", params={"error": "access_denied", "state": "s1"})
+        assert resp.status_code == 400
+        assert "text/html" in resp.headers.get("content-type", "")
+        assert "access_denied" in resp.text

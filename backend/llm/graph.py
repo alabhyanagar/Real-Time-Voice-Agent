@@ -71,6 +71,7 @@ class VoiceAgentGraph:
         self._tool_calls = 0
         self._last_confirmation_result = None
         self.last_resume_text = ""
+        self.last_resume_interrupted = False
         self.bound_model = model.bind_tools(self.tools) if self.tools else model
         self.executor = ToolExecutor(
             ToolRegistry(tool_definitions or None),
@@ -186,6 +187,14 @@ class VoiceAgentGraph:
     def _thread_config(session_id: str, turn_id: str, generation_id: str) -> dict:
         return {"configurable": {"thread_id": f"{session_id}:{turn_id}:{generation_id}"}}
 
+    @staticmethod
+    def _extract_text(content: object) -> str:
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            return "".join(block.get("text", "") for block in content if isinstance(block, dict))
+        return str(content or "")
+
     async def resume_confirmation(
         self,
         confirmation_id: str,
@@ -198,19 +207,18 @@ class VoiceAgentGraph:
         """Resume the exact LangGraph interrupt associated with one tool approval."""
         self._last_confirmation_result = None
         self.last_resume_text = ""
+        self.last_resume_interrupted = False
         config = self._thread_config(session_id, turn_id, generation_id)
         resumed_state = await self.graph.ainvoke(
             Command(resume={"confirmation_id": confirmation_id, "approved": approved}),
             config={**config, "recursion_limit": max(4, self.max_tool_calls * 2 + 2)},
         )
+        self.last_resume_interrupted = bool(isinstance(resumed_state, dict) and resumed_state.get("__interrupt__"))
         messages = resumed_state.get("messages", []) if isinstance(resumed_state, dict) else []
-        if messages:
+        if messages and not self.last_resume_interrupted:
             last = messages[-1]
             if not getattr(last, "tool_calls", None):
-                content = getattr(last, "content", "")
-                if isinstance(content, list):
-                    content = "".join(block.get("text", "") if isinstance(block, dict) else str(block) for block in content)
-                self.last_resume_text = str(content or "").strip()
+                self.last_resume_text = self._extract_text(getattr(last, "content", "")).strip()
         return self._last_confirmation_result
 
     async def astream(self, messages: list[BaseMessage], **context):
@@ -220,8 +228,8 @@ class VoiceAgentGraph:
             if result:
                 last = result[-1]
                 has_pending_tools = bool(getattr(last, "tool_calls", None))
-                content = getattr(last, "content", "")
-                if not (has_pending_tools and not str(content or "").strip()):
+                text = self._extract_text(getattr(last, "content", "")).strip()
+                if not (has_pending_tools and not text):
                     yield last
             return
         async for chunk in self.bound_model.astream(messages):

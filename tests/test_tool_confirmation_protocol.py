@@ -79,3 +79,33 @@ def test_tts_service_aligns_odd_byte_chunks_to_even_pcm_frames():
         assert all(len(c) % 2 == 0 for c in out)
 
     asyncio.run(run())
+
+
+def test_astream_skips_list_content_with_no_text_when_tool_calls_pending():
+    from backend.llm.graph import VoiceAgentGraph
+
+    @tool
+    def noop_tool(x: str) -> str:
+        """No-op tool."""
+        return x
+
+    class ListToolModel:
+        def bind_tools(self, _tools):
+            return self
+
+        async def ainvoke(self, _messages):
+            return AIMessage(
+                content=[{"type": "tool_use", "id": "c1", "name": "noop_tool"}],
+                tool_calls=[{"name": "noop_tool", "args": {"x": "1"}, "id": "c1", "type": "tool_call"}],
+            )
+
+    async def run():
+        graph = VoiceAgentGraph(
+            ListToolModel(),
+            tools=[noop_tool],
+            tool_definitions=[ToolDefinition(noop_tool, risk_level="medium", requires_confirmation=True)],
+        )
+        chunks = [c async for c in graph.astream([HumanMessage(content="run")], session_id="s", user_id="u", turn_id="t", generation_id="g")]
+        assert chunks == []
+
+    asyncio.run(run())

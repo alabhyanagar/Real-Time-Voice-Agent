@@ -138,3 +138,102 @@ def test_demo_websocket_user_text_and_confirmation_spoken_resume():
 
                 assert got_audio is True
                 assert got_summary == "I have created the Agenda item for you."
+
+
+def test_quota_exceeded_emits_valid_error_event_and_keeps_listening():
+    import asyncio
+    from types import SimpleNamespace
+    from backend.services.pipeline_orchestrator import PipelineOrchestrator
+
+    events = []
+
+    async def run():
+        orch = PipelineOrchestrator.__new__(PipelineOrchestrator)
+        orch.websocket = SimpleNamespace(scope={"voice_session_id": "s-q", "voice_sequence": 0})
+        orch.session = SimpleNamespace(session_id="s-q", user_id="u-q", generation_id="g-q", begin_turn=lambda: "t-q")
+        orch.turn_id = "t-0"
+        orch._sequence = 0
+        orch.state = "LISTENING"
+        orch.accumulated_transcript = ""
+        orch._pending_confirmations = {}
+
+        async def fake_send(payload):
+            events.append(payload)
+
+        async def fake_set_state(state):
+            orch.state = state
+
+        orch._safe_send_json = fake_send
+        orch._set_state = fake_set_state
+
+        with patch("backend.services.pipeline_orchestrator.quota_manager.check_turn", new=AsyncMock(return_value=(False, "Daily turn limit reached."))):
+            await orch.handle_transcript("Hello", is_final=True)
+
+    asyncio.run(run())
+    err = next(e for e in events if e.get("type") == "error")
+    assert err["code"] == "QUOTA_EXCEEDED"
+    assert err["turn_id"] == "t-q"
+    assert any(e.get("type") == "state" and e.get("state") == "listening" for e in events)
+
+
+def test_confirmation_uses_recorded_turn_and_recovers_if_tts_fails():
+    import asyncio
+    from types import SimpleNamespace
+    from backend.services.pipeline_orchestrator import PipelineOrchestrator
+    from backend.tools.schemas import ToolResult
+
+    events = []
+
+    async def run():
+        orch = PipelineOrchestrator.__new__(PipelineOrchestrator)
+        orch.websocket = SimpleNamespace(scope={"voice_session_id": "s-c", "voice_sequence": 0})
+        orch.session = SimpleNamespace(session_id="s-c", user_id="u-c", generation_id="g-new")
+        orch.turn_id = "t-new"
+        orch._sequence = 0
+        orch._filler_task = None
+        orch.state = "LISTENING"
+        orch.conversation_history = []
+        orch.memory = SimpleNamespace(append_turn=AsyncMock(), set_session_state=AsyncMock())
+        orch._pending_confirmations = {}
+
+        recorded_calls = []
+
+        async def fake_resolve(conf_id, approved, *, session_id, user_id, turn_id, generation_id):
+            recorded_calls.append((conf_id, turn_id, generation_id))
+            return ToolResult(tool_name="demo_tool", call_id="c1", status="success", output="ok"), "Action done."
+
+        async def failing_tts(_text_iter):
+            raise RuntimeError("TTS down")
+            yield b""
+
+        orch.llm = SimpleNamespace(resolve_tool_confirmation_with_summary=fake_resolve)
+        orch.tts = SimpleNamespace(stream_audio_from_text=failing_tts)
+
+        async def fake_send(payload):
+            events.append(payload)
+
+        async def fake_set_state(state):
+            orch.state = state
+
+        orch._safe_send_json = fake_send
+        orch._safe_send_bytes = AsyncMock()
+        orch._set_state = fake_set_state
+
+        orch.turn_id = "t-orig"
+        orch.session.generation_id = "g-orig"
+        await orch.handle_tool_event({
+            "tool_name": "demo_tool",
+            "status": "confirmation_required",
+            "confirmation_id": "conf-123",
+            "prompt": "Confirm?",
+        })
+        # Simulate another turn overwriting turn_id / generation_id before modal click
+        orch.turn_id = "t-new"
+        orch.session.generation_id = "g-new"
+
+        await orch.handle_tool_confirmation("conf-123", True)
+        assert recorded_calls == [("conf-123", "t-orig", "g-orig")]
+        assert orch.state == "LISTENING"
+        assert any(e.get("type") == "response_text_delta" and e.get("is_final") for e in events)
+
+    asyncio.run(run())

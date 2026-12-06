@@ -162,6 +162,21 @@ class BraveSearchWebToolTests(unittest.TestCase):
             self.assertIn("Python 3.13", payload["items"][0]["title"])
             self.assertEqual(payload["items"][0]["source"], "docs.python.org")
 
+    def test_ddg_html_parser_does_not_misalign_when_result_omits_snippet(self):
+        ddg_html = (
+            '<div class="result results_links">'
+            '<a href="https://first.example.com" class="result__a">First Without Snippet</a>'
+            '</div>'
+            '<div class="result results_links">'
+            '<a href="https://second.example.com" class="result__a">Second With Snippet</a>'
+            '<a class="result__snippet">Correct snippet for second result.</a>'
+            '</div>'
+        )
+        items = WebService._parse_duckduckgo_html(ddg_html, 5)
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[0]["snippet"], "")
+        self.assertEqual(items[1]["snippet"], "Correct snippet for second result.")
+
     def test_orchestrator_web_search_emits_citation_ui_card(self):
         import asyncio
         from types import SimpleNamespace as _NS

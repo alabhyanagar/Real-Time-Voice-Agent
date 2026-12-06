@@ -203,7 +203,7 @@ async def audio_websocket_endpoint(websocket: WebSocket):
                         break
                     event = parse_event(text_data, direction="client")
                     if (
-                        event.type not in {"hello", "audio_format", "ping", "audio_frame", "cancel", "flush"}
+                        event.type not in {"hello", "audio_format", "ping", "audio_frame", "cancel", "flush", "tool_confirmation_response"}
                         and event.generation_id
                         and event.generation_id != websocket.scope["voice_generation_id"]
                     ):
@@ -242,7 +242,12 @@ async def audio_websocket_endpoint(websocket: WebSocket):
                             "reason": event.reason,
                         })
                     elif isinstance(event, ToolConfirmationResponseEvent):
-                        await orchestrator.handle_tool_confirmation(event.confirmation_id, event.approved)
+                        prior = getattr(orchestrator, "current_task", None)
+                        if prior and not prior.done():
+                            prior.cancel()
+                        task = asyncio.create_task(orchestrator.handle_tool_confirmation(event.confirmation_id, event.approved))
+                        task.add_done_callback(lambda t: logger.error("Confirmation task failed: %s", t.exception()) if not t.cancelled() and t.exception() else None)
+                        orchestrator.current_task = task
                     elif isinstance(event, UserTextEvent):
                         await orchestrator.handle_text_input(event.text)
                 except (ValueError, json.JSONDecodeError) as protocol_error:

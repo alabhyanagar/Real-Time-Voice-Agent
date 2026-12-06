@@ -81,7 +81,6 @@ async function sendTextPrompt(text) {
         await connect({ withMic: false });
         return;
     }
-    renderTranscript(text, true);
     send('user_text', { text });
 }
 
@@ -215,7 +214,6 @@ function handleServerMessage(data) {
         send('audio_format', { format: data.audio_format });
         while (pendingTextQueue.length > 0) {
             const queued = pendingTextQueue.shift();
-            renderTranscript(queued, true);
             send('user_text', { text: queued });
         }
         return;
