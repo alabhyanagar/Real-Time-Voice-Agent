@@ -146,6 +146,8 @@ class VoiceAgentGraph:
                         content = resumed.error_message or "The requested tool action was not completed."
                 else:
                     content = result.error_message or "Tool execution failed."
+            if len(content) > 5_000:
+                content = content[:5_000] + "... [truncated]"
             tool_messages.append(ToolMessage(content=content, tool_call_id=call_id, name=name))
         self._tool_calls = tool_call_count
         return {"messages": tool_messages, "tool_call_count": tool_call_count}

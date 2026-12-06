@@ -223,7 +223,8 @@ class WebService:
             text = re.sub(r"(?is)<(script|style|noscript).*?>.*?</\1>", " ", text)
             text = re.sub(r"(?s)<[^>]+>", " ", text)
             text = html.unescape(re.sub(r"\s+", " ", text)).strip()
-        bounded_text = text[: settings.WEB_MAX_RESPONSE_BYTES]
+        max_chars = getattr(settings, "WEB_FETCH_MAX_TEXT_CHARS", 4000)
+        bounded_text = text[: min(settings.WEB_MAX_RESPONSE_BYTES, max_chars)]
         safe_text = f"<<<EXTERNAL_UNTRUSTED_CONTENT source=\"{current}\">>>\n{bounded_text}\n<<<END_EXTERNAL_UNTRUSTED_CONTENT>>>"
         return json.dumps({"url": current, "retrieved_at": datetime.now(timezone.utc).isoformat(), "content_type": content_type, "title": title, "text": safe_text}, separators=(",", ":"))
 

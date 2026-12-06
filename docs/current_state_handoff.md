@@ -1,6 +1,32 @@
 # Voice Agent Continuation Handoff
 
-## Current project snapshot — 2026-11-16
+## Current project snapshot — 2026-12-06
+
+- **Stage:** First stable localhost demo release (`feat/first-stable-demo-release`)
+  — verified end-to-end with Silero VAD, Deepgram Flux STT, Groq
+  (`qwen/qwen3.8-27b`) + LangGraph tools, and ElevenLabs/Deepgram TTS.
+- **Key improvements in this release:**
+  - Restored full `pytest` suite (`pytest<9.0.0`, `pytest-asyncio<1.0.0`) and
+    fixed Python 3.10 runtime regressions (`ToolExecutor` `asyncio.TimeoutError`,
+    `agent/graph.py` `RunnableConfig` token queue, `llm/graph.py`
+    `_interrupt_with_config`, offline-first `silero_vad` package preload).
+  - Curated `ToolRegistry` by capability group (`TOOL_GROUPS`) with automatic
+    pruning of unconfigured Google/Workspace groups, bounded `web_fetch`
+    extracted text (`WEB_FETCH_MAX_TEXT_CHARS=4000`), and bounded tool output
+    to prevent Groq 7,000 ITPM overflows.
+  - Added zero-key DuckDuckGo web search fallback when `WEB_SEARCH_API_KEY` is
+    empty and fixed missing `import json` for `web_search` citation cards.
+  - Fixed confirmation-gated tool resume to speak LLM summaries over TTS,
+    added `UserTextEvent` (`user_text`) hybrid text fallback, honored
+    `TTS_PROVIDER`, and added 2-byte PCM chunk alignment server- and client-side.
+  - Unified local presenter identity (`anonymous:local`), added
+    `/api/v1/capabilities` and `/api/v1/oauth/google/status`, and upgraded
+    `frontend/index.html` + `frontend/static/app_modular.js` with text chat
+    fallback, quick demo prompts, RAG document uploader/manager, capabilities
+    strip, and live OAuth popup status.
+  - Added `demo_workspace/` fixtures and `scripts/start_demo.ps1` launcher.
+
+## Previous snapshot — 2026-11-16
 
 - **Stage:** The 16-step implementation plan is complete. Current work is
   post-plan integration and stabilization; do not treat the older Step 8/Step 9

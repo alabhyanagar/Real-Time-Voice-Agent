@@ -119,6 +119,7 @@ class Settings(BaseSettings):
     WEB_ALLOWED_DOMAINS: List[str] = Field(default_factory=list)
     WEB_MAX_RESULTS: int = 10
     WEB_MAX_RESPONSE_BYTES: int = 1_000_000
+    WEB_FETCH_MAX_TEXT_CHARS: int = 4_000
     WEB_FETCH_TIMEOUT_SECONDS: float = 15.0
     WEB_USER_AGENT: str = "RealTimeVoiceAgent/1.0"
     GOOGLE_ACCESS_TOKEN: str = ""

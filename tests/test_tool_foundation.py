@@ -156,3 +156,19 @@ def test_registry_filters_by_tool_groups():
     assert "web_search" in names
     assert "device_command_execute" not in names
     assert "sms_send" not in names
+
+
+def test_effective_tool_groups_prunes_unconfigured_providers(monkeypatch):
+    from backend.core import config
+    from backend.services.llm_service import effective_tool_groups
+
+    monkeypatch.setattr(config.settings, "TOOL_GROUPS", ["safe", "web", "workspace", "google"])
+    monkeypatch.setattr(config.settings, "WORKSPACE_ROOTS", [])
+    monkeypatch.setattr(config.settings, "GOOGLE_OAUTH_CLIENT_ID", "")
+    monkeypatch.setattr(config.settings, "GOOGLE_OAUTH_CLIENT_SECRET", "")
+    monkeypatch.setattr(config.settings, "GOOGLE_ACCESS_TOKEN", "")
+    groups = effective_tool_groups(config.settings)
+    assert "safe" in groups
+    assert "web" in groups
+    assert "workspace" not in groups
+    assert "google" not in groups

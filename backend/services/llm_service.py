@@ -14,12 +14,33 @@ from backend.tools.schemas import ToolContext, ToolResult
 
 logger = logging.getLogger("uvicorn.error")
 
+
+def effective_tool_groups(config=settings) -> list[str]:
+    """Filter configured tool groups to only those whose runtime dependencies exist."""
+    groups: list[str] = []
+    has_google = bool(
+        (getattr(config, "GOOGLE_OAUTH_CLIENT_ID", "") and getattr(config, "GOOGLE_OAUTH_CLIENT_SECRET", ""))
+        or getattr(config, "GOOGLE_ACCESS_TOKEN", "")
+    )
+    has_workspace = bool(getattr(config, "WORKSPACE_ROOTS", None))
+    for group in getattr(config, "TOOL_GROUPS", []):
+        normalized = str(group).strip().lower()
+        if not normalized:
+            continue
+        if normalized == "google" and not has_google:
+            continue
+        if normalized == "workspace" and not has_workspace:
+            continue
+        groups.append(normalized)
+    return groups
+
+
 class LLMService:
     """Expose one provider-neutral streaming interface to the pipeline."""
     def __init__(self, on_tool_event=None):
         self.model = build_provider(settings)
         self.on_tool_event = on_tool_event
-        self.tool_registry = ToolRegistry(groups=settings.TOOL_GROUPS)
+        self.tool_registry = ToolRegistry(groups=effective_tool_groups(settings))
         self.tools_enabled = False
         self.graph = VoiceAgentGraph(self.model)
         if settings.TOOLS_ENABLED and self.model is not None:

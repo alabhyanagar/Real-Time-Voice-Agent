@@ -39,3 +39,13 @@ def test_fetch_enforces_response_limit(monkeypatch):
     transport = httpx.MockTransport(lambda request: httpx.Response(200, text="0123456789"))
     with pytest.raises(WebToolError, match="size limit"):
         WebService(httpx.Client(transport=transport)).fetch(url="https://example.com")
+
+
+def test_fetch_bounds_extracted_text_for_llm_context(monkeypatch):
+    public_dns(monkeypatch)
+    long_body = "Python 3.13 release notes. " * 1000
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, headers={"content-type": "text/html"}, text=f"<html><body><p>{long_body}</p></body></html>")
+    )
+    result = json.loads(WebService(httpx.Client(transport=transport)).fetch(url="https://example.com/py313"))
+    assert len(result["text"]) <= 4300

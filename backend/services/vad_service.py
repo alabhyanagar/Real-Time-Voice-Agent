@@ -36,10 +36,15 @@ class VADService:
             with cls._model_lock:
                 if cls._model_cache is None:
                     torch.set_num_threads(1)
-                    cls._model_cache, cls._utils_cache = torch.hub.load(
-                        repo_or_dir="snakers4/silero-vad", model="silero_vad",
-                        force_reload=False, trust_repo=True
-                    )
+                    try:
+                        from silero_vad import load_silero_vad
+                        cls._model_cache = load_silero_vad()
+                        cls._utils_cache = ()
+                    except Exception:
+                        cls._model_cache, cls._utils_cache = torch.hub.load(
+                            repo_or_dir="snakers4/silero-vad", model="silero_vad",
+                            force_reload=False, trust_repo=True, skip_validation=True
+                        )
             logger.info("Silero VAD model preloaded successfully.")
             return True
         except Exception as e:

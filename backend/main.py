@@ -108,9 +108,11 @@ async def readiness_check():
 
 @app.get("/api/v1/capabilities")
 async def runtime_capabilities():
+    from backend.services.llm_service import effective_tool_groups
     from backend.tools.registry import ToolRegistry
 
-    active_tools = [d.tool.name for d in ToolRegistry(groups=settings.TOOL_GROUPS).definitions] if settings.TOOLS_ENABLED else []
+    active_groups = effective_tool_groups(settings)
+    active_tools = [d.tool.name for d in ToolRegistry(groups=active_groups).definitions] if settings.TOOLS_ENABLED else []
     web_search_mode = "brave" if settings.WEB_SEARCH_API_KEY else "duckduckgo_fallback"
     return {
         "environment": settings.ENVIRONMENT,
@@ -119,7 +121,7 @@ async def runtime_capabilities():
         "stt_provider": settings.STT_PROVIDER,
         "tts_provider": settings.TTS_PROVIDER,
         "tools_enabled": settings.TOOLS_ENABLED,
-        "tool_groups": list(settings.TOOL_GROUPS),
+        "tool_groups": active_groups,
         "active_tools": active_tools,
         "web_search_mode": web_search_mode,
         "google_oauth_configured": bool(settings.GOOGLE_OAUTH_CLIENT_ID and settings.GOOGLE_OAUTH_CLIENT_SECRET),

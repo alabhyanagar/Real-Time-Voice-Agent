@@ -416,8 +416,15 @@ class PipelineOrchestrator:
             except Exception as exc:
                 logger.warning("RAG retrieval failed; continuing without documents: %s", exc)
 
+            bounded_history = self.conversation_history
+            if len(bounded_history) > 10:
+                if bounded_history[0].get("role") == "system":
+                    bounded_history = [bounded_history[0], *bounded_history[-9:]]
+                else:
+                    bounded_history = bounded_history[-10:]
+
             llm_stream = self.llm.stream_response(
-                self.conversation_history,
+                bounded_history,
                 session_id=self._session_id(),
                 user_id=self.session.user_id,
                 turn_id=self.turn_id,
