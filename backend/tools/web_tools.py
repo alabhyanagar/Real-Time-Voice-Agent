@@ -65,7 +65,13 @@ class WebService:
     @staticmethod
     def _normalise_results(payload: object, query: str, max_results: int) -> list[dict]:
         if isinstance(payload, dict):
-            candidates = payload.get("results") or payload.get("organic_results") or payload.get("web", {}).get("results", [])
+            candidates = (
+                payload.get("results")
+                or payload.get("organic")
+                or payload.get("organic_results")
+                or payload.get("items")
+                or payload.get("web", {}).get("results", [])
+            )
             if not candidates and payload.get("RelatedTopics"):
                 candidates = payload["RelatedTopics"]
         else:
@@ -194,20 +200,45 @@ class WebService:
         if max_results <= 0 or max_results > settings.WEB_MAX_RESULTS:
             raise WebToolError(f"max_results must be between 1 and {settings.WEB_MAX_RESULTS}")
         endpoint = settings.WEB_SEARCH_ENDPOINT.strip()
-        provider = getattr(settings, "WEB_SEARCH_PROVIDER", "brave")
+        provider = getattr(settings, "WEB_SEARCH_PROVIDER", "google")
+        serper_key = getattr(settings, "SERPER_API_KEY", "").strip()
+        google_key = getattr(settings, "GOOGLE_SEARCH_API_KEY", "").strip()
+        google_cx = getattr(settings, "GOOGLE_SEARCH_CX", "").strip()
         use_ddg_fallback = (
-            not settings.WEB_SEARCH_API_KEY
-            and provider == "brave"
+            not serper_key
+            and not (google_key and google_cx)
+            and not settings.WEB_SEARCH_API_KEY
+            and provider in {"google", "brave"}
             and (not endpoint or "api.search.brave.com" in endpoint)
         )
-        if not endpoint and not use_ddg_fallback:
+        if not endpoint and not use_ddg_fallback and not serper_key and not (google_key and google_cx):
             raise WebToolError("Web search is not configured")
 
         client = self.client or httpx.Client(timeout=settings.WEB_FETCH_TIMEOUT_SECONDS, follow_redirects=False)
         close = self.client is None
         results: list[dict] = []
         try:
-            if use_ddg_fallback:
+            if serper_key:
+                serper_url = self._validate_url("https://google.serper.dev/search", allowed_domains=settings.WEB_ALLOWED_DOMAINS)
+                response = client.post(
+                    serper_url,
+                    json={"q": query, "num": max_results},
+                    headers={"X-API-KEY": serper_key, "Content-Type": "application/json", "User-Agent": settings.WEB_USER_AGENT},
+                )
+                response.raise_for_status()
+                payload = json.loads(self._response_bytes(response))
+                results = self._normalise_results(payload, query, max_results)
+            elif google_key and google_cx:
+                cse_url = self._validate_url("https://www.googleapis.com/customsearch/v1", allowed_domains=settings.WEB_ALLOWED_DOMAINS)
+                response = client.get(
+                    cse_url,
+                    params={"key": google_key, "cx": google_cx, "q": query, "num": min(max_results, 10)},
+                    headers={"User-Agent": settings.WEB_USER_AGENT, "Accept": "application/json"},
+                )
+                response.raise_for_status()
+                payload = json.loads(self._response_bytes(response))
+                results = self._normalise_results(payload, query, max_results)
+            elif use_ddg_fallback:
                 ddg_url = self._validate_url("https://html.duckduckgo.com/html/", allowed_domains=settings.WEB_ALLOWED_DOMAINS)
                 response = client.get(
                     ddg_url,
@@ -255,14 +286,21 @@ class WebService:
         current = self._validate_url(url, allowed_domains=settings.WEB_ALLOWED_DOMAINS)
         client = self.client or httpx.Client(timeout=settings.WEB_FETCH_TIMEOUT_SECONDS, follow_redirects=False)
         close = self.client is None
+        fetch_headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
         try:
-            response = client.get(current, headers={"User-Agent": settings.WEB_USER_AGENT, "Accept": "text/html,application/xhtml+xml,text/plain"})
-            if response.is_redirect:
+            response = client.get(current, headers=fetch_headers)
+            for _ in range(4):
+                if not response.is_redirect:
+                    break
                 location = response.headers.get("location")
                 if not location:
                     raise WebToolError("Redirect did not include a destination")
                 current = self._validate_url(urljoin(current, location), allowed_domains=settings.WEB_ALLOWED_DOMAINS)
-                response = client.get(current, headers={"User-Agent": settings.WEB_USER_AGENT, "Accept": "text/html,application/xhtml+xml,text/plain"})
+                response = client.get(current, headers=fetch_headers)
             response.raise_for_status()
             raw = self._response_bytes(response)
             content_type = response.headers.get("content-type", "").split(";", 1)[0].lower()
@@ -274,13 +312,64 @@ class WebService:
                 client.close()
         title = self._title(text)
         if extract_text and ("html" in content_type or not content_type):
-            text = re.sub(r"(?is)<(script|style|noscript).*?>.*?</\1>", " ", text)
+            text = re.sub(r"(?is)<(script|style|noscript|nav|footer|aside).*?>.*?</\1>", " ", text)
             text = re.sub(r"(?s)<[^>]+>", " ", text)
             text = html.unescape(re.sub(r"\s+", " ", text)).strip()
         max_chars = max(0, int(getattr(settings, "WEB_FETCH_MAX_TEXT_CHARS", 4000)))
         bounded_text = text[: min(settings.WEB_MAX_RESPONSE_BYTES, max_chars)]
         safe_text = f"<<<EXTERNAL_UNTRUSTED_CONTENT source=\"{current}\">>>\n{bounded_text}\n<<<END_EXTERNAL_UNTRUSTED_CONTENT>>>"
         return json.dumps({"url": current, "retrieved_at": datetime.now(timezone.utc).isoformat(), "content_type": content_type, "title": title, "text": safe_text}, separators=(",", ":"))
+
+    _WMO_CODES = {
+        0: "Clear sky", 1: "Mainly clear", 2: "Partly cloudy", 3: "Overcast",
+        45: "Fog", 48: "Rime fog", 51: "Light drizzle", 53: "Moderate drizzle",
+        55: "Dense drizzle", 61: "Slight rain", 63: "Moderate rain", 65: "Heavy rain",
+        71: "Slight snow", 73: "Moderate snow", 75: "Heavy snow",
+        80: "Rain showers", 81: "Moderate rain showers", 82: "Violent rain showers",
+        95: "Thunderstorm",
+    }
+
+    def weather(self, *, city: str) -> str:
+        city = city.strip()
+        if not city or len(city) > 120:
+            raise WebToolError("City name must contain 1-120 characters")
+        geo_url = self._validate_url("https://geocoding-api.open-meteo.com/v1/search", allowed_domains=settings.WEB_ALLOWED_DOMAINS)
+        forecast_url = self._validate_url("https://api.open-meteo.com/v1/forecast", allowed_domains=settings.WEB_ALLOWED_DOMAINS)
+        client = self.client or httpx.Client(timeout=settings.WEB_FETCH_TIMEOUT_SECONDS, follow_redirects=False)
+        close = self.client is None
+        try:
+            geo_resp = client.get(geo_url, params={"name": city, "count": 1, "language": "en", "format": "json"})
+            geo_resp.raise_for_status()
+            geo_data = geo_resp.json()
+            locations = geo_data.get("results") or []
+            if not locations:
+                raise WebToolError(f"Could not find weather location for '{city}'")
+            loc = locations[0]
+            fc_resp = client.get(
+                forecast_url,
+                params={
+                    "latitude": loc["latitude"],
+                    "longitude": loc["longitude"],
+                    "current": "temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code",
+                },
+            )
+            fc_resp.raise_for_status()
+            current = fc_resp.json().get("current") or {}
+        except (httpx.HTTPError, ValueError, KeyError) as exc:
+            raise WebToolError("Weather lookup failed") from exc
+        finally:
+            if close:
+                client.close()
+        code = int(current.get("weather_code", -1)) if current.get("weather_code") is not None else -1
+        return json.dumps({
+            "city": loc.get("name", city),
+            "country": loc.get("country", ""),
+            "temperature_c": current.get("temperature_2m"),
+            "humidity_percent": current.get("relative_humidity_2m"),
+            "wind_speed_kmh": current.get("wind_speed_10m"),
+            "condition": self._WMO_CODES.get(code, "Variable conditions"),
+            "retrieved_at": datetime.now(timezone.utc).isoformat(),
+        }, separators=(",", ":"))
 
     @staticmethod
     def summarize(*, source: str, max_sentences: int = 5) -> str:
@@ -338,3 +427,9 @@ def web_summarize(source: str, max_sentences: int = 5) -> str:
 def web_extract_facts(source: str, max_facts: int = 20) -> str:
     """Extract bounded, source-linked factual sentences from fetched text."""
     return WebService.extract_facts(source=source, max_facts=max_facts)
+
+
+@tool
+def get_weather(city: str) -> str:
+    """Get live current weather conditions (temperature, humidity, wind, sky) for any city."""
+    return WebService().weather(city=city)

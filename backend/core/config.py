@@ -113,9 +113,12 @@ class Settings(BaseSettings):
     WORKSPACE_GIT_TIMEOUT_SECONDS: float = 15.0
     WORKSPACE_ALLOWED_EXTENSIONS: List[str] = Field(default_factory=list)
     WORKSPACE_SECRET_FILE_PATTERNS: List[str] = Field(default_factory=lambda: [".env", "*.pem", "*.key", "*secret*", "*credential*", "id_rsa", "id_ed25519"])
-    WEB_SEARCH_PROVIDER: Literal["brave", "generic"] = "brave"
+    WEB_SEARCH_PROVIDER: Literal["google", "brave", "generic"] = "google"
     WEB_SEARCH_ENDPOINT: str = "https://api.search.brave.com/res/v1/web/search"
     WEB_SEARCH_API_KEY: str = ""
+    SERPER_API_KEY: str = ""
+    GOOGLE_SEARCH_API_KEY: str = ""
+    GOOGLE_SEARCH_CX: str = ""
     WEB_ALLOWED_DOMAINS: List[str] = Field(default_factory=list)
     WEB_MAX_RESULTS: int = 10
     WEB_MAX_RESPONSE_BYTES: int = 1_000_000

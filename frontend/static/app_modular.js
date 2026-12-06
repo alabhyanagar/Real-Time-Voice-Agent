@@ -235,6 +235,7 @@ function handleServerMessage(data) {
     if (data.type === 'audio_flush') {
         protocol?.generationChanged(data.generation_id);
         audio.flush();
+        currentResponse = null;
         setVisualState('interrupted');
         return;
     }
@@ -301,6 +302,7 @@ function renderTranscript(text, final) {
         currentTranscript = null;
     }
     transcriptLog.scrollTop = transcriptLog.scrollHeight;
+    if (transcriptLog.parentElement) transcriptLog.parentElement.scrollTop = transcriptLog.parentElement.scrollHeight;
 }
 
 function renderResponse(text, final) {
@@ -311,6 +313,7 @@ function renderResponse(text, final) {
     currentResponse.textContent = `Agent: ${currentResponse.dataset.text}`;
     if (final) currentResponse = null;
     transcriptLog.scrollTop = transcriptLog.scrollHeight;
+    if (transcriptLog.parentElement) transcriptLog.parentElement.scrollTop = transcriptLog.parentElement.scrollHeight;
 }
 
 function renderToolStatus(data) {
@@ -454,23 +457,20 @@ const googleStatusText = document.getElementById('google-status');
 const exportTranscriptBtn = document.getElementById('export-transcript-btn');
 const deleteDataBtn = document.getElementById('delete-data-btn');
 
+let googleOAuthConfigured = false;
+
 async function refreshGoogleStatus() {
     if (!googleStatusText) return;
     try {
         const resp = await fetch('/api/v1/oauth/google/status');
         if (!resp.ok) return;
         const data = await resp.json();
+        googleOAuthConfigured = Boolean(data.configured);
         if (!data.configured) {
-            googleStatusText.textContent = 'Status: OAuth client not configured in .env';
-            if (googleConnectBtn) {
-                googleConnectBtn.disabled = true;
-                googleConnectBtn.classList.add('opacity-50', 'cursor-not-allowed');
-            }
+            googleStatusText.textContent = data.connected
+                ? 'Status: Connected via access token (OAuth popup requires .env client ID/secret)'
+                : 'Status: Add GOOGLE_OAUTH_CLIENT_ID & SECRET in .env to connect';
             return;
-        }
-        if (googleConnectBtn) {
-            googleConnectBtn.disabled = false;
-            googleConnectBtn.classList.remove('opacity-50', 'cursor-not-allowed');
         }
         googleStatusText.textContent = data.connected
             ? `Status: Connected (${data.scopes.length} scopes)`
@@ -488,6 +488,10 @@ window.addEventListener('message', (event) => {
 
 if (googleConnectBtn) {
     googleConnectBtn.addEventListener('click', () => {
+        if (!googleOAuthConfigured) {
+            showError('Google OAuth is not configured yet: add GOOGLE_OAUTH_CLIENT_ID, GOOGLE_OAUTH_CLIENT_SECRET, and GOOGLE_OAUTH_ENCRYPTION_KEY to .env and restart the server.');
+            return;
+        }
         const scopes = [
             'https://www.googleapis.com/auth/gmail.readonly',
             'https://www.googleapis.com/auth/calendar.readonly',

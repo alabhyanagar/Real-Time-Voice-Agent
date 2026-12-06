@@ -14,6 +14,7 @@ class StaticRoutesTests(unittest.TestCase):
         self.assertIn("Real-Time Multimodal Voice Agent", response.text)
         self.assertIn("[hidden] { display: none !important; }", response.text)
         self.assertNotIn('id="confirmation-modal" class="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex', response.text)
+        self.assertIn('id="transcript-log" class="text-sm text-slate-300 space-y-2.5 flex-1 overflow-y-auto', response.text)
 
     def test_privacy_route(self):
         response = self.client.get("/privacy")

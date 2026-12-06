@@ -177,6 +177,36 @@ class BraveSearchWebToolTests(unittest.TestCase):
         self.assertEqual(items[0]["snippet"], "")
         self.assertEqual(items[1]["snippet"], "Correct snippet for second result.")
 
+    def test_serper_google_search_provider(self):
+        mock_response = MagicMock()
+        mock_response.content = json.dumps({
+            "organic": [
+                {"title": "Delhi Weather - AccuWeather", "link": "https://www.accuweather.com/en/in/delhi/202396/weather-forecast/202396", "snippet": "Sunny 24C"}
+            ]
+        }).encode()
+        mock_response.raise_for_status = MagicMock()
+        mock_client = MagicMock()
+        mock_client.post.return_value = mock_response
+
+        mock_settings = SimpleNamespace(
+            WEB_SEARCH_PROVIDER="google",
+            WEB_SEARCH_ENDPOINT="https://api.search.brave.com/res/v1/web/search",
+            WEB_SEARCH_API_KEY="",
+            SERPER_API_KEY="serper-test-key",
+            GOOGLE_SEARCH_API_KEY="",
+            GOOGLE_SEARCH_CX="",
+            WEB_ALLOWED_DOMAINS=[],
+            WEB_MAX_RESULTS=5,
+            WEB_MAX_RESPONSE_BYTES=1_000_000,
+            WEB_FETCH_TIMEOUT_SECONDS=10.0,
+            WEB_USER_AGENT="RealTimeVoiceAgent/1.0",
+        )
+        with patch("backend.tools.web_tools.settings", mock_settings):
+            payload = json.loads(WebService(client=mock_client).search(query="Delhi weather accuweather", max_results=3))
+            self.assertEqual(len(payload["items"]), 1)
+            self.assertIn("accuweather.com", payload["items"][0]["url"])
+            self.assertEqual(payload["items"][0]["snippet"], "Sunny 24C")
+
     def test_orchestrator_web_search_emits_citation_ui_card(self):
         import asyncio
         from types import SimpleNamespace as _NS

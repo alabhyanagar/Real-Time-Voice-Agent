@@ -7,7 +7,7 @@ from langchain_core.tools import BaseTool
 
 from .safe_tools import calculate, get_current_time
 from .schemas import ToolRisk
-from .web_tools import web_extract_facts, web_fetch, web_search, web_summarize
+from .web_tools import get_weather, web_extract_facts, web_fetch, web_search, web_summarize
 from .google_tools import (
     CALENDAR_FREEBUSY_SCOPE,
     CALENDAR_EVENTS_SCOPE,
@@ -108,6 +108,7 @@ class ToolRegistry:
             ToolDefinition(workspace_git_revert_commit, risk_level="high", requires_confirmation=True, timeout_seconds=20.0, rate_limit=5, group="workspace"),
             ToolDefinition(web_search, timeout_seconds=15.0, rate_limit=30, group="web"),
             ToolDefinition(web_fetch, timeout_seconds=15.0, rate_limit=60, group="web"),
+            ToolDefinition(get_weather, timeout_seconds=15.0, rate_limit=30, group="web"),
             ToolDefinition(web_summarize, timeout_seconds=10.0, rate_limit=30, group="web"),
             ToolDefinition(web_extract_facts, timeout_seconds=10.0, rate_limit=30, group="web"),
             ToolDefinition(google_gmail_search, required_scopes=(GMAIL_READ_SCOPE,), timeout_seconds=15.0, rate_limit=30, group="google"),

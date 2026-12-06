@@ -113,7 +113,14 @@ async def runtime_capabilities():
 
     active_groups = effective_tool_groups(settings)
     active_tools = [d.tool.name for d in ToolRegistry(groups=active_groups).definitions] if settings.TOOLS_ENABLED else []
-    web_search_mode = "brave" if settings.WEB_SEARCH_API_KEY else "duckduckgo_fallback"
+    if settings.SERPER_API_KEY:
+        web_search_mode = "serper_google"
+    elif settings.GOOGLE_SEARCH_API_KEY and settings.GOOGLE_SEARCH_CX:
+        web_search_mode = "google_cse"
+    elif settings.WEB_SEARCH_API_KEY:
+        web_search_mode = "brave"
+    else:
+        web_search_mode = "duckduckgo_fallback"
     return {
         "environment": settings.ENVIRONMENT,
         "llm_provider": settings.LLM_PROVIDER,
