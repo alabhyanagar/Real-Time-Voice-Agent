@@ -124,6 +124,22 @@ class AuthTests(unittest.TestCase):
             claims = authenticate_http(mock_req)
             self.assertIsNone(claims)
 
+    def test_dev_mode_unifies_http_and_websocket_anonymous_identity(self):
+        mock_req = SimpleNamespace(headers={})
+        mock_ws = SimpleNamespace(headers={}, query_params={}, client=SimpleNamespace(host="127.0.0.1"))
+        mock_settings = SimpleNamespace(
+            JWT_SECRET=None,
+            JWT_ALGORITHM="HS256",
+            JWT_ISSUER=None,
+            JWT_AUDIENCE=None,
+            ENVIRONMENT="development",
+        )
+        with patch("backend.core.security.settings", mock_settings):
+            http_claims = authenticate_http(mock_req)
+            ws_claims = authenticate_websocket(mock_ws)
+            self.assertEqual(http_claims["sub"], "anonymous:local")
+            self.assertEqual(ws_claims["sub"], "anonymous:local")
+
 
 if __name__ == "__main__":
     unittest.main()

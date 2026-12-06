@@ -1,12 +1,15 @@
 """Authenticated Google OAuth lifecycle endpoints."""
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
 
 from backend.core.config import settings
 from backend.core.security import authenticate_http
 from backend.integrations.google_oauth import OAuthError, get_default_google_oauth_service
 
 router = APIRouter(prefix="/oauth/google", tags=["google-oauth"])
+
+
 def _user_id(request: Request) -> str:
     claims = authenticate_http(request)
     if not claims or not claims.get("sub"):
@@ -14,15 +17,29 @@ def _user_id(request: Request) -> str:
     return str(claims["sub"])
 
 
+@router.get("/status")
+async def google_oauth_status(request: Request):
+    user_id = _user_id(request)
+    configured = bool(settings.GOOGLE_OAUTH_CLIENT_ID and settings.GOOGLE_OAUTH_CLIENT_SECRET)
+    oauth = get_default_google_oauth_service()
+    scopes = sorted(oauth.scopes_for_user(user_id))
+    stored = oauth.tokens.get(user_id)
+    connected = bool(stored and stored.get("access_token")) or bool(settings.GOOGLE_ACCESS_TOKEN)
+    return {"configured": configured, "connected": connected, "scopes": scopes}
+
+
 @router.get("/start")
-async def google_oauth_start(request: Request, scopes: str):
+async def google_oauth_start(request: Request, scopes: str, redirect: bool = False):
     user_id = _user_id(request)
     oauth = get_default_google_oauth_service()
     requested = [scope.strip() for scope in scopes.split() if scope.strip()]
     try:
-        return oauth.authorization_url(user_id, requested)
+        payload = oauth.authorization_url(user_id, requested)
     except OAuthError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if redirect:
+        return RedirectResponse(url=payload["authorization_url"], status_code=302)
+    return payload
 
 
 @router.get("/callback")
@@ -32,10 +49,26 @@ async def google_oauth_callback(request: Request, state: str, code: str):
     if pending is None:
         raise HTTPException(status_code=400, detail="OAuth state is missing or expired")
     try:
-        result = oauth.exchange_code(user_id=pending.user_id, state=state, code=code)
+        oauth.exchange_code(user_id=pending.user_id, state=state, code=code)
     except OAuthError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"connected": True, **result}
+    html = """<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Google Workspace Connected</title></head>
+<body style="font-family:system-ui,sans-serif;background:#020617;color:#e2e8f0;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;">
+  <div style="text-align:center;padding:24px;border:1px solid #334155;border-radius:12px;background:#0f172a;">
+    <h2 style="margin:0 0 8px;color:#22d3ee;">Google Workspace Connected</h2>
+    <p style="margin:0;font-size:14px;color:#94a3b8;">You can close this tab and return to the Voice Agent.</p>
+  </div>
+  <script>
+    if (window.opener) {
+      window.opener.postMessage({ type: "google_oauth_connected" }, window.location.origin);
+      setTimeout(() => window.close(), 1200);
+    }
+  </script>
+</body>
+</html>"""
+    return HTMLResponse(content=html)
 
 
 @router.post("/revoke")

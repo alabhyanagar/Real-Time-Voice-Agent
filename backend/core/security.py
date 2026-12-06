@@ -19,8 +19,7 @@ def authenticate_websocket(websocket: WebSocket) -> dict[str, Any] | None:
     if not settings.JWT_SECRET:
         if settings.ENVIRONMENT == "production":
             return None
-        client = getattr(websocket, "client", None)
-        return {"sub": f"anonymous:{getattr(client, 'host', 'local')}"}
+        return {"sub": "anonymous:local"}
     if not token:
         return None
 
@@ -47,11 +46,11 @@ def authenticate_http(request: Request) -> dict[str, Any] | None:
     """Authenticate an HTTP request using the same JWT policy as WebSockets."""
     authorization = request.headers.get("authorization", "")
     token = authorization[7:].strip() if authorization.lower().startswith("bearer ") else None
-    if not token:
+    if not settings.JWT_SECRET:
         if settings.ENVIRONMENT == "production":
             return None
-        return {"sub": "anonymous:http"}
-    if not settings.JWT_SECRET:
+        return {"sub": "anonymous:local"}
+    if not token:
         return None
     try:
         import jwt

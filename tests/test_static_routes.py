@@ -24,6 +24,23 @@ class StaticRoutesTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn("Application Support", response.text)
 
+    def test_capabilities_endpoint_returns_runtime_summary(self):
+        response = self.client.get("/api/v1/capabilities")
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertIn("tools_enabled", data)
+        self.assertIn("active_tools", data)
+        self.assertIn("web_search_mode", data)
+        self.assertIn("google_oauth_configured", data)
+
+    def test_google_oauth_status_endpoint(self):
+        response = self.client.get("/api/v1/oauth/google/status")
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertIn("configured", data)
+        self.assertIn("connected", data)
+        self.assertIsInstance(data["scopes"], list)
+
 
 if __name__ == "__main__":
     unittest.main()
