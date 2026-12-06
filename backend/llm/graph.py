@@ -51,6 +51,7 @@ class VoiceAgentState(TypedDict):
     turn_id: str
     generation_id: str
     granted_scopes: frozenset[str]
+    tool_call_count: int
 
 class VoiceAgentGraph:
     """Compiled graph and insertion point for tools and memory."""
@@ -69,6 +70,7 @@ class VoiceAgentGraph:
         self.on_tool_event = on_tool_event
         self._tool_calls = 0
         self._last_confirmation_result = None
+        self.last_resume_text = ""
         self.bound_model = model.bind_tools(self.tools) if self.tools else model
         self.executor = ToolExecutor(
             ToolRegistry(tool_definitions or None),
@@ -92,10 +94,11 @@ class VoiceAgentGraph:
         if self.on_tool_event is not None:
             await self.on_tool_event(payload)
 
-    async def _run_tools(self, state: VoiceAgentState, config: RunnableConfig) -> dict[str, list[BaseMessage]]:
+    async def _run_tools(self, state: VoiceAgentState, config: RunnableConfig) -> dict[str, object]:
         """Execute model-selected tools with policy, timeout, and status hooks."""
         last_message = state["messages"][-1]
         tool_messages: list[BaseMessage] = []
+        tool_call_count = int(state.get("tool_call_count", 0))
         for call in getattr(last_message, "tool_calls", []):
             name = call.get("name", "unknown")
             call_id = call.get("id", name)
@@ -103,7 +106,7 @@ class VoiceAgentGraph:
             if definition is None:
                 content = f"Tool '{name}' is not registered."
                 await self._emit_tool_event({"tool_name": name, "call_id": call_id, "status": "failed", "detail": content})
-            elif self._tool_calls >= self.max_tool_calls:
+            elif tool_call_count >= self.max_tool_calls:
                 content = "The tool call limit for this turn has been reached."
                 await self._emit_tool_event({"tool_name": name, "call_id": call_id, "status": "failed", "detail": content})
             else:
@@ -119,7 +122,7 @@ class VoiceAgentGraph:
                 )
                 result = await self.executor.execute(request, context)
                 if result.status == "success":
-                    self._tool_calls += 1
+                    tool_call_count += 1
                     content = str(result.output)
                 elif result.status == "confirmation_required":
                     decision = _interrupt_with_config({
@@ -137,14 +140,15 @@ class VoiceAgentGraph:
                         resumed = await self.executor.reject_confirmation(result.confirmation_id or "", context)
                     self._last_confirmation_result = resumed
                     if resumed.status == "success":
-                        self._tool_calls += 1
+                        tool_call_count += 1
                         content = str(resumed.output)
                     else:
                         content = resumed.error_message or "The requested tool action was not completed."
                 else:
                     content = result.error_message or "Tool execution failed."
             tool_messages.append(ToolMessage(content=content, tool_call_id=call_id, name=name))
-        return {"messages": tool_messages}
+        self._tool_calls = tool_call_count
+        return {"messages": tool_messages, "tool_call_count": tool_call_count}
 
     async def _respond(self, state: VoiceAgentState) -> dict[str, list[BaseMessage]]:
         response = await self.bound_model.ainvoke(state["messages"])
@@ -170,6 +174,7 @@ class VoiceAgentGraph:
                 "turn_id": turn_id,
                 "generation_id": generation_id,
                 "granted_scopes": granted_scopes,
+                "tool_call_count": 0,
             },
             config={**config, "recursion_limit": max(4, self.max_tool_calls * 2 + 2)},
         )
@@ -190,11 +195,20 @@ class VoiceAgentGraph:
     ):
         """Resume the exact LangGraph interrupt associated with one tool approval."""
         self._last_confirmation_result = None
+        self.last_resume_text = ""
         config = self._thread_config(session_id, turn_id, generation_id)
-        await self.graph.ainvoke(
+        resumed_state = await self.graph.ainvoke(
             Command(resume={"confirmation_id": confirmation_id, "approved": approved}),
             config={**config, "recursion_limit": max(4, self.max_tool_calls * 2 + 2)},
         )
+        messages = resumed_state.get("messages", []) if isinstance(resumed_state, dict) else []
+        if messages:
+            last = messages[-1]
+            if not getattr(last, "tool_calls", None):
+                content = getattr(last, "content", "")
+                if isinstance(content, list):
+                    content = "".join(block.get("text", "") if isinstance(block, dict) else str(block) for block in content)
+                self.last_resume_text = str(content or "").strip()
         return self._last_confirmation_result
 
     async def astream(self, messages: list[BaseMessage], **context):
@@ -202,7 +216,11 @@ class VoiceAgentGraph:
         if self.tools:
             result = await self.ainvoke(messages, **context)
             if result:
-                yield result[-1]
+                last = result[-1]
+                has_pending_tools = bool(getattr(last, "tool_calls", None))
+                content = getattr(last, "content", "")
+                if not (has_pending_tools and not str(content or "").strip()):
+                    yield last
             return
         async for chunk in self.bound_model.astream(messages):
             yield chunk

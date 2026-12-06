@@ -98,6 +98,19 @@ class LLMService:
             generation_id=generation_id,
         )
 
+    async def resolve_tool_confirmation_with_summary(self, confirmation_id: str, approved: bool, *, session_id: str, user_id: str, turn_id: str, generation_id: str) -> tuple[ToolResult | None, str]:
+        """Resume or reject a pending confirmation and return both ToolResult and resumed LLM text."""
+        result = await self.resolve_tool_confirmation(
+            confirmation_id,
+            approved,
+            session_id=session_id,
+            user_id=user_id,
+            turn_id=turn_id,
+            generation_id=generation_id,
+        )
+        summary = str(getattr(self.graph, "last_resume_text", "") or "").strip()
+        return result, summary
+
     @staticmethod
     def _text_content(content) -> str:
         if isinstance(content, str):

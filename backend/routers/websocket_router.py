@@ -11,7 +11,7 @@ from backend.core.rate_limit import ConnectionRateLimiter
 from backend.core.security import authenticate_websocket
 from backend.protocol.audio_frames import validate_audio_frame
 from backend.protocol import parse_event
-from backend.protocol.messages import AudioFormat, AudioFormatEvent, AudioFrameMetadata, CancelEvent, FlushEvent, HelloEvent, PingEvent, ToolConfirmationResponseEvent
+from backend.protocol.messages import AudioFormat, AudioFormatEvent, AudioFrameMetadata, CancelEvent, FlushEvent, HelloEvent, PingEvent, ToolConfirmationResponseEvent, UserTextEvent
 from backend.services.pipeline_orchestrator import PipelineOrchestrator
 from backend.sessions.session_manager import session_manager
 
@@ -243,6 +243,8 @@ async def audio_websocket_endpoint(websocket: WebSocket):
                         })
                     elif isinstance(event, ToolConfirmationResponseEvent):
                         await orchestrator.handle_tool_confirmation(event.confirmation_id, event.approved)
+                    elif isinstance(event, UserTextEvent):
+                        await orchestrator.handle_text_input(event.text)
                 except (ValueError, json.JSONDecodeError) as protocol_error:
                     await _send_error(websocket, session_id, "INVALID_PROTOCOL_MESSAGE", str(protocol_error))
                     await websocket.close(code=status.WS_1008_POLICY_VIOLATION)

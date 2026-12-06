@@ -203,22 +203,93 @@ class PipelineOrchestrator:
                     logger.debug("Could not parse web_search citations for UI: %s", exc)
 
     async def handle_tool_confirmation(self, confirmation_id: str, approved: bool):
-        """Execute or reject a user-bound pending tool confirmation."""
-        result = await self.llm.resolve_tool_confirmation(
-            confirmation_id,
-            approved,
-            session_id=self._session_id(),
-            user_id=self.session.user_id,
-            turn_id=self.turn_id,
-            generation_id=self.session.generation_id,
-        )
+        """Execute or reject a user-bound pending tool confirmation and speak the result."""
+        if hasattr(self.llm, "resolve_tool_confirmation_with_summary"):
+            result, summary = await self.llm.resolve_tool_confirmation_with_summary(
+                confirmation_id,
+                approved,
+                session_id=self._session_id(),
+                user_id=self.session.user_id,
+                turn_id=self.turn_id,
+                generation_id=self.session.generation_id,
+            )
+        else:
+            result = await self.llm.resolve_tool_confirmation(
+                confirmation_id,
+                approved,
+                session_id=self._session_id(),
+                user_id=self.session.user_id,
+                turn_id=self.turn_id,
+                generation_id=self.session.generation_id,
+            )
+            summary = ""
         if result is None:
             await self._send_event(ErrorEvent(session_id=self._session_id(), turn_id=self.turn_id, code="TOOLS_DISABLED", message="Tool execution is disabled."))
             return
         status = "completed" if result.status == "success" else "failed"
         await self._send_event(ToolStatusEvent(session_id=self._session_id(), turn_id=self.turn_id, tool_name=result.tool_name, status=status, detail=result.error_message))
-        message = "The requested action is complete." if result.status == "success" else (result.error_message or "The requested action was not completed.")
-        await self._send_event(ResponseTextDeltaEvent(session_id=self._session_id(), turn_id=self.turn_id, response_id=self.response_id or str(uuid4()), text=message, is_final=True))
+        default_msg = "The requested action is complete." if result.status == "success" else (result.error_message or "The requested action was not completed.")
+        message = summary or default_msg
+        await self._speak_text(message)
+
+    async def _speak_text(self, message: str):
+        """Stream TTS audio and final response text for an assistant message."""
+        if not message.strip():
+            return
+        self.response_id = str(uuid4())
+        await self._set_state("SPEAKING")
+        await self._send_state("speaking")
+        await self._send_event(AudioStartEvent(
+            session_id=self._session_id(),
+            turn_id=self.turn_id,
+            response_id=self.response_id,
+        ))
+
+        async def _text_iter():
+            yield message
+
+        async for audio_chunk in self.tts.stream_audio_from_text(_text_iter()):
+            if self.state != "SPEAKING":
+                break
+            await self._safe_send_bytes(audio_chunk)
+
+        if self.state == "SPEAKING":
+            await self._send_event(AudioEndEvent(
+                session_id=self._session_id(),
+                turn_id=self.turn_id,
+                response_id=self.response_id,
+            ))
+            self.conversation_history.append({"role": "assistant", "content": message})
+            try:
+                await self.memory.append_turn(
+                    self.session.user_id,
+                    self._session_id(),
+                    role="assistant",
+                    content=message,
+                    turn_id=self.turn_id,
+                    metadata={"response_id": self.response_id, "generation_id": self.session.generation_id},
+                )
+            except Exception as exc:
+                logger.warning("Assistant confirmation turn could not be persisted: %s", exc)
+            await self._send_event(ResponseTextDeltaEvent(
+                session_id=self._session_id(),
+                turn_id=self.turn_id,
+                response_id=self.response_id,
+                text=message,
+                is_final=True,
+            ))
+            await self._set_state("LISTENING")
+            await self._send_state("listening")
+
+    async def handle_text_input(self, text: str):
+        """Process a client text turn through the same pipeline as finalized STT speech."""
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return
+        if self.state in ("SPEAKING", "PROCESSING"):
+            await self.interrupt(preserve_vad=True)
+        await self._set_state("LISTENING")
+        await self.handle_transcript(cleaned, is_final=True)
 
     async def start(self):
         await self.outbound.start()
@@ -280,10 +351,10 @@ class PipelineOrchestrator:
                     session_id=self._session_id(),
                     code="QUOTA_EXCEEDED",
                     message=quota_warning,
-                    recoverable=True,
+                    retryable=False,
                 ))
-                await self._set_state("IDLE")
-                await self._send_state("idle")
+                await self._set_state("LISTENING")
+                await self._send_state("listening")
                 return
             await self._set_state("PROCESSING")
             await self._send_state("processing")
