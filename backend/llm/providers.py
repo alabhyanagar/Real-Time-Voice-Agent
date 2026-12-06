@@ -3,7 +3,7 @@ from typing import Any
 from backend.core.config import Settings, settings
 
 def _common_kwargs(config: Settings) -> dict[str, Any]:
-    return {"temperature": 0.7, "max_tokens": 150, "timeout": config.PROVIDER_READ_TIMEOUT_SECONDS, "max_retries": config.PROVIDER_MAX_RETRIES}
+    return {"temperature": 0.7, "max_tokens": 400, "timeout": config.PROVIDER_READ_TIMEOUT_SECONDS, "max_retries": config.PROVIDER_MAX_RETRIES}
 
 def build_chat_model(config: Settings = settings):
     """Build the configured LangChain chat model lazily."""

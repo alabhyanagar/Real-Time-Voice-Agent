@@ -1,0 +1,6 @@
+Demo Presentation Agenda — Tomorrow
+1. Live Voice Conversation & Instant Barge-In Demo
+2. Deterministic Tools: Current Time (Asia/Kolkata) & Arithmetic Calculation
+3. Live Web Search with Clickable Source Citations
+4. Knowledge Base (RAG): Upload Document & Grounded Q&A
+5. Local Workspace Tools: Read Files & Confirmation-Gated File Creation
