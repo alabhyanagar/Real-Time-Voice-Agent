@@ -14,6 +14,17 @@ class TTSService:
         # Default verified premade voice ID (e.g. George "JBFqnCBsd6RMkjVDRZzb")
         self.voice_id = getattr(settings, "ELEVENLABS_VOICE_ID", "JBFqnCBsd6RMkjVDRZzb")
         self._cancelled = False
+        self._client: httpx.AsyncClient | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(timeout=20.0)
+        return self._client
+
+    async def close(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+        self._client = None
 
     def cancel(self) -> None:
         """Cancel the current provider stream (used by barge-in)."""
@@ -41,32 +52,32 @@ class TTSService:
         url = f"https://api.elevenlabs.io/v1/text-to-speech/{self.voice_id}/stream?output_format=pcm_16000"
         headers = {"xi-api-key": self.elevenlabs_api_key, "Content-Type": "application/json", "Accept": "audio/pcm"}
         payload = {"text": text, "model_id": self.model_id, "voice_settings": {"stability": 0.5, "similarity_boost": 0.75}}
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            async with client.stream("POST", url, headers=headers, json=payload) as response:
-                if response.status_code != 200:
-                    logger.warning("ElevenLabs returned %s", response.status_code)
+        client = self._get_client()
+        async with client.stream("POST", url, headers=headers, json=payload) as response:
+            if response.status_code != 200:
+                logger.warning("ElevenLabs returned %s", response.status_code)
+                return
+            async for chunk in response.aiter_bytes(chunk_size=1024):
+                if self._cancelled:
                     return
-                async for chunk in response.aiter_bytes(chunk_size=1024):
-                    if self._cancelled:
-                        return
-                    if chunk:
-                        yield chunk
+                if chunk:
+                    yield chunk
 
     async def _stream_deepgram(self, text: str) -> AsyncGenerator[bytes, None]:
         if not self.deepgram_api_key or self._cancelled:
             return
         url = "https://api.deepgram.com/v1/speak?model=aura-asteria-en&encoding=linear16&sample_rate=16000"
         headers = {"Authorization": f"Token {self.deepgram_api_key}", "Content-Type": "application/json"}
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            async with client.stream("POST", url, headers=headers, json={"text": text}) as response:
-                if response.status_code != 200:
-                    logger.warning("Deepgram TTS returned %s", response.status_code)
+        client = self._get_client()
+        async with client.stream("POST", url, headers=headers, json={"text": text}) as response:
+            if response.status_code != 200:
+                logger.warning("Deepgram TTS returned %s", response.status_code)
+                return
+            async for chunk in response.aiter_bytes(chunk_size=1024):
+                if self._cancelled:
                     return
-                async for chunk in response.aiter_bytes(chunk_size=1024):
-                    if self._cancelled:
-                        return
-                    if chunk:
-                        yield chunk
+                if chunk:
+                    yield chunk
 
     async def _stream_sentence(self, text: str) -> AsyncGenerator[bytes, None]:
         if self._cancelled or not text.strip():

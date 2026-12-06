@@ -62,3 +62,13 @@ def test_google_oauth_callback_handles_user_denied_error_gracefully():
         assert resp.status_code == 400
         assert "text/html" in resp.headers.get("content-type", "")
         assert "access_denied" in resp.text
+
+
+def test_mime_message_uses_real_crlf_headers():
+    import base64
+
+    raw = GoogleWorkspaceService._mime_message(to="user@example.com", subject="Hi", body="Body", cc=None, bcc=None)
+    padded = raw + "=" * (-len(raw) % 4)
+    decoded = base64.urlsafe_b64decode(padded.encode()).decode()
+    assert "\r\nSubject: Hi\r\n" in decoded
+    assert "\\r\\n" not in decoded

@@ -5,6 +5,7 @@ import { TelemetryPanel } from '/static/telemetry.js';
 
 const $ = (id) => document.getElementById(id);
 const toggleButton = $('toggle-btn');
+const stopSpeakingButton = $('stop-speaking-btn');
 const muteButton = $('mute-btn');
 const deviceSelect = $('device-select');
 const statusDot = $('status-dot');
@@ -27,7 +28,7 @@ const ragDocList = $('rag-doc-list');
 const ragStatus = $('rag-status');
 const telemetry = new TelemetryPanel($('telemetry-values'));
 const state = new SessionState();
-const audio = new AudioClient({ onFrame: sendAudioFrame, onSpeaking: () => setVisualState('speaking') });
+const audio = new AudioClient({ onFrame: sendAudioFrame });
 
 let socket = null;
 let protocol = null;
@@ -40,6 +41,13 @@ let toolCallCounter = 0;
 const uploadedDocs = [];
 
 toggleButton?.addEventListener('click', () => (state.connected ? disconnect(true) : connect({ withMic: true })));
+
+stopSpeakingButton?.addEventListener('click', () => {
+    audio.flush();
+    if (socket?.readyState === WebSocket.OPEN) {
+        send('cancel', { reason: 'user_cancel' });
+    }
+});
 
 muteButton?.addEventListener('click', () => {
     const muted = muteButton.getAttribute('aria-pressed') !== 'true';
@@ -292,6 +300,13 @@ function clearPlaceholder() {
     transcriptLog.querySelector('p.italic')?.remove();
 }
 
+function scrollTranscriptToBottom() {
+    requestAnimationFrame(() => {
+        if (transcriptLog) transcriptLog.scrollTop = transcriptLog.scrollHeight;
+        if (transcriptLog?.parentElement) transcriptLog.parentElement.scrollTop = transcriptLog.parentElement.scrollHeight;
+    });
+}
+
 function renderTranscript(text, final) {
     clearPlaceholder();
     currentTranscript ||= Object.assign(document.createElement('p'), { className: 'text-slate-200 bg-slate-800/50 rounded-lg px-3 py-1.5' });
@@ -301,8 +316,7 @@ function renderTranscript(text, final) {
         currentTranscript.className = 'text-slate-200 bg-slate-800/60 rounded-lg px-3 py-1.5';
         currentTranscript = null;
     }
-    transcriptLog.scrollTop = transcriptLog.scrollHeight;
-    if (transcriptLog.parentElement) transcriptLog.parentElement.scrollTop = transcriptLog.parentElement.scrollHeight;
+    scrollTranscriptToBottom();
 }
 
 function renderResponse(text, final) {
@@ -312,8 +326,7 @@ function renderResponse(text, final) {
     currentResponse.dataset.text = final ? text : `${currentResponse.dataset.text || ''}${text}`;
     currentResponse.textContent = `Agent: ${currentResponse.dataset.text}`;
     if (final) currentResponse = null;
-    transcriptLog.scrollTop = transcriptLog.scrollHeight;
-    if (transcriptLog.parentElement) transcriptLog.parentElement.scrollTop = transcriptLog.parentElement.scrollHeight;
+    scrollTranscriptToBottom();
 }
 
 function renderToolStatus(data) {
@@ -486,6 +499,10 @@ window.addEventListener('message', (event) => {
     }
 });
 
+window.addEventListener('focus', () => {
+    refreshGoogleStatus();
+});
+
 if (googleConnectBtn) {
     googleConnectBtn.addEventListener('click', () => {
         if (!googleOAuthConfigured) {
@@ -498,7 +515,15 @@ if (googleConnectBtn) {
             'https://www.googleapis.com/auth/calendar.events',
             'https://www.googleapis.com/auth/gmail.send',
         ].join(' ');
-        window.open(`/api/v1/oauth/google/start?scopes=${encodeURIComponent(scopes)}&redirect=true`, '_blank', 'width=520,height=680');
+        const popup = window.open(`/api/v1/oauth/google/start?scopes=${encodeURIComponent(scopes)}&redirect=true`, '_blank', 'width=520,height=680');
+        if (popup) {
+            const poll = setInterval(() => {
+                if (popup.closed) {
+                    clearInterval(poll);
+                    refreshGoogleStatus();
+                }
+            }, 1000);
+        }
     });
 }
 

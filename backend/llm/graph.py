@@ -1,4 +1,6 @@
 """LangGraph boundary for the conversational response agent."""
+import asyncio
+import contextlib
 from typing import Annotated, Awaitable, Callable, TypedDict, Sequence
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import BaseMessage, ToolMessage
@@ -153,7 +155,18 @@ class VoiceAgentGraph:
         self._tool_calls = tool_call_count
         return {"messages": tool_messages, "tool_call_count": tool_call_count}
 
-    async def _respond(self, state: VoiceAgentState) -> dict[str, list[BaseMessage]]:
+    async def _respond(self, state: VoiceAgentState, config: RunnableConfig) -> dict[str, list[BaseMessage]]:
+        token_queue = (config.get("configurable") or {}).get("_token_queue")
+        if token_queue is not None and hasattr(self.bound_model, "astream"):
+            full = None
+            async for chunk in self.bound_model.astream(state["messages"]):
+                full = chunk if full is None else full + chunk
+                if not getattr(chunk, "tool_call_chunks", None) and not getattr(full, "tool_calls", None):
+                    text = self._extract_text(getattr(chunk, "content", ""))
+                    if text:
+                        await token_queue.put(text)
+            if full is not None:
+                return {"messages": [full]}
         response = await self.bound_model.ainvoke(state["messages"])
         return {"messages": [response]}
 
@@ -224,13 +237,60 @@ class VoiceAgentGraph:
     async def astream(self, messages: list[BaseMessage], **context):
         """Stream model chunks through the graph-owned model boundary."""
         if self.tools:
-            result = await self.ainvoke(messages, **context)
-            if result:
-                last = result[-1]
-                has_pending_tools = bool(getattr(last, "tool_calls", None))
-                text = self._extract_text(getattr(last, "content", "")).strip()
-                if not (has_pending_tools and not text):
-                    yield last
+            if not hasattr(self.bound_model, "astream"):
+                result = await self.ainvoke(messages, **context)
+                if result:
+                    last = result[-1]
+                    has_pending_tools = bool(getattr(last, "tool_calls", None))
+                    text = self._extract_text(getattr(last, "content", "")).strip()
+                    if not (has_pending_tools and not text):
+                        yield last
+                return
+            session_id = context.get("session_id", "legacy-session")
+            user_id = context.get("user_id", "legacy-user")
+            turn_id = context.get("turn_id", "legacy-turn")
+            generation_id = context.get("generation_id", "legacy-generation")
+            granted_scopes = context.get("granted_scopes", frozenset())
+            token_queue: asyncio.Queue[str | None] = asyncio.Queue()
+            config = self._thread_config(session_id, turn_id, generation_id)
+            config["configurable"]["_token_queue"] = token_queue
+            config["recursion_limit"] = max(4, self.max_tool_calls * 2 + 2)
+            run_task = asyncio.create_task(
+                self.graph.ainvoke(
+                    {
+                        "messages": messages,
+                        "session_id": session_id,
+                        "user_id": user_id,
+                        "turn_id": turn_id,
+                        "generation_id": generation_id,
+                        "granted_scopes": granted_scopes,
+                        "tool_call_count": 0,
+                    },
+                    config=config,
+                )
+            )
+            run_task.add_done_callback(lambda _t: token_queue.put_nowait(None))
+            streamed = False
+            try:
+                while True:
+                    token = await token_queue.get()
+                    if token is None:
+                        break
+                    streamed = True
+                    yield token
+                final_state = await run_task
+                if not streamed and isinstance(final_state, dict) and final_state.get("messages"):
+                    last = final_state["messages"][-1]
+                    has_pending_tools = bool(getattr(last, "tool_calls", None))
+                    text = self._extract_text(getattr(last, "content", "")).strip()
+                    if not (has_pending_tools and not text):
+                        yield last
+            except asyncio.CancelledError:
+                if not run_task.done():
+                    run_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await run_task
+                raise
             return
         async for chunk in self.bound_model.astream(messages):
             yield chunk

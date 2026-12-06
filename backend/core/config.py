@@ -39,7 +39,7 @@ class Settings(BaseSettings):
 
     # Existing Groq configuration retained for backwards compatibility.
     GROQ_API_KEY: str = ""
-    GROQ_MODEL: str = "qwen/qwen3.8-27b"
+    GROQ_MODEL: str = "openai/gpt-oss-120b"
 
     # Future provider credentials. Empty values are valid in development when
     # that provider is not selected.
@@ -54,8 +54,8 @@ class Settings(BaseSettings):
 
     # Provider request controls.
     PROVIDER_CONNECT_TIMEOUT_SECONDS: float = 5.0
-    PROVIDER_READ_TIMEOUT_SECONDS: float = 30.0
-    PROVIDER_MAX_RETRIES: int = 2
+    PROVIDER_READ_TIMEOUT_SECONDS: float = 20.0
+    PROVIDER_MAX_RETRIES: int = 1
 
     # WebSocket and audio limits. Enforcement will be added in later steps.
     ALLOWED_ORIGINS: List[str] = Field(
@@ -103,6 +103,7 @@ class Settings(BaseSettings):
     MAX_TOOL_CALLS_PER_TURN: int = 4
     TOOLS_ENABLED: bool = False
     TOOL_GROUPS: List[str] = Field(default_factory=lambda: ["safe", "web", "workspace", "google"])
+    CORE_TOOLS_ONLY: bool = True
     WORKSPACE_ROOTS: List[str] = Field(default_factory=list)
     WORKSPACE_MAX_LIST_RESULTS: int = 100
     WORKSPACE_MAX_SEARCH_FILE_BYTES: int = 1_000_000
@@ -123,7 +124,7 @@ class Settings(BaseSettings):
     WEB_MAX_RESULTS: int = 10
     WEB_MAX_RESPONSE_BYTES: int = 1_000_000
     WEB_FETCH_MAX_TEXT_CHARS: int = 4_000
-    WEB_FETCH_TIMEOUT_SECONDS: float = 15.0
+    WEB_FETCH_TIMEOUT_SECONDS: float = 8.0
     WEB_USER_AGENT: str = "RealTimeVoiceAgent/1.0"
     GOOGLE_ACCESS_TOKEN: str = ""
     GOOGLE_API_BASE_URL: str = "https://www.googleapis.com"
@@ -161,8 +162,9 @@ class Settings(BaseSettings):
     TWILIO_ALLOWED_DESTINATIONS: List[str] = Field(default_factory=list)
     WS_RATE_LIMIT_PER_MINUTE: int = 12_000
     WS_MAX_CONNECTIONS_PER_USER: int = 4
-    VAD_SPEECH_ONSET_FRAMES: int = 2
-    VAD_SILENCE_HANGOVER_FRAMES: int = 5
+    BARGE_IN_ENABLED: bool = False
+    VAD_SPEECH_ONSET_FRAMES: int = 7
+    VAD_SILENCE_HANGOVER_FRAMES: int = 6
 
     # Observability configuration.
     TELEMETRY_ENABLED: bool = False

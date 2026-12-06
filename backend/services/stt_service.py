@@ -79,8 +79,8 @@ class STTService:
         try:
             with self.client.listen.v2.connect(
                 model="flux-general-multi",
-                language_hint=["en", "hi"],
-                eot_threshold=0.7,
+                language_hint=["en"],
+                eot_threshold=0.8,
                 eot_timeout_ms=5000,
                 encoding="linear16",
                 sample_rate=16000,

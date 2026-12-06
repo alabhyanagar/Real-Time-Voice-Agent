@@ -54,8 +54,10 @@ class GoogleWorkspaceService:
         try:
             response = client.request(method, f"{settings.GOOGLE_API_BASE_URL.rstrip('/')}{path}", headers={"Authorization": f"Bearer {self.access_token}", "Accept": "application/json"}, params=params, json=json_body)
             if response.status_code in {401, 403}:
-                raise GoogleToolError("Google OAuth authorization was rejected")
-            response.raise_for_status()
+                raise GoogleToolError(f"Google OAuth authorization was rejected ({response.status_code}). Please reconnect Google in the UI.")
+            if response.status_code >= 400:
+                detail = response.text[:300]
+                raise GoogleToolError(f"Google API error {response.status_code}: {detail}")
             payload = response.json() if response.content else {}
             if not isinstance(payload, dict):
                 raise GoogleToolError("Google returned an invalid response")
@@ -83,9 +85,18 @@ class GoogleWorkspaceService:
             raise GoogleToolError("Invalid Gmail message ID")
         params = {"format": "full" if include_body else "metadata", "metadataHeaders": ["From", "To", "Subject", "Date"]}
         payload = self._request("GET", f"/gmail/v1/users/me/messages/{quote(message_id, safe='')}", scope=GMAIL_READ_SCOPE, params=params)
-        if not include_body:
-            payload.pop("payload", None)
-        return json.dumps({"message": payload, "retrieved_at": datetime.now(timezone.utc).isoformat()}, separators=(",", ":"))
+        headers_list = (payload.get("payload") or {}).get("headers") or []
+        headers = {str(h.get("name", "")).lower(): str(h.get("value", "")) for h in headers_list if isinstance(h, dict)}
+        compact = {
+            "id": payload.get("id", message_id),
+            "threadId": payload.get("threadId"),
+            "from": headers.get("from", ""),
+            "to": headers.get("to", ""),
+            "subject": headers.get("subject", ""),
+            "date": headers.get("date", ""),
+            "snippet": str(payload.get("snippet", ""))[:500],
+        }
+        return json.dumps({"message": compact, "retrieved_at": datetime.now(timezone.utc).isoformat()}, separators=(",", ":"))
 
     def gmail_summarize(self, *, message_id: str) -> str:
         result = json.loads(self.gmail_read(message_id=message_id, include_body=True))
@@ -222,7 +233,7 @@ class GoogleWorkspaceService:
             lines.insert(1, f"Cc: {cc}")
         if bcc:
             lines.insert(1, f"Bcc: {bcc}")
-        return base64.urlsafe_b64encode(("\\r\\n".join(lines) + "\\r\\n\\r\\n" + body).encode()).decode().rstrip("=")
+        return base64.urlsafe_b64encode(("\r\n".join(lines) + "\r\n\r\n" + body).encode()).decode().rstrip("=")
 
     @staticmethod
     def _validate_time(value: str) -> None:

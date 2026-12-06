@@ -90,7 +90,30 @@ class ToolDefinition:
 class ToolRegistry:
     """Explicit allow-list of tools exposed to the model."""
 
-    def __init__(self, definitions: Sequence[ToolDefinition] | None = None, groups: Sequence[str] | None = None):
+    CORE_TOOL_NAMES = frozenset({
+        "calculate",
+        "get_current_time",
+        "web_search",
+        "web_fetch",
+        "get_weather",
+        "workspace_list_files",
+        "workspace_search",
+        "workspace_read_file",
+        "workspace_create_file",
+        "workspace_apply_patch",
+        "google_gmail_search",
+        "google_gmail_read",
+        "google_gmail_send",
+        "google_calendar_list",
+        "google_calendar_create",
+    })
+
+    def __init__(
+        self,
+        definitions: Sequence[ToolDefinition] | None = None,
+        groups: Sequence[str] | None = None,
+        core_only: bool = False,
+    ):
         all_definitions = tuple(definitions or (
             ToolDefinition(calculate, group="safe"),
             ToolDefinition(get_current_time, group="safe"),
@@ -158,9 +181,12 @@ class ToolRegistry:
         ))
         if groups is not None and "all" not in groups:
             allowed_groups = {str(g).strip().lower() for g in groups if str(g).strip()}
-            self.definitions = tuple(d for d in all_definitions if d.group in allowed_groups)
+            filtered = tuple(d for d in all_definitions if d.group in allowed_groups)
         else:
-            self.definitions = all_definitions
+            filtered = all_definitions
+        if core_only and definitions is None:
+            filtered = tuple(d for d in filtered if d.tool.name in self.CORE_TOOL_NAMES)
+        self.definitions = filtered
         names = [definition.tool.name for definition in self.definitions]
         if len(names) != len(set(names)):
             raise ValueError("Tool names must be unique")

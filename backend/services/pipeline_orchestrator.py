@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import inspect
 import json
 import logging
 import time
@@ -23,6 +24,7 @@ from backend.protocol.messages import (
     UiCardEvent,
 )
 from backend.services.llm_service import LLMService
+from backend.core.config import settings
 from backend.core.quota_manager import quota_manager
 from backend.integrations.google_oauth import get_default_google_oauth_service
 from backend.integrations.microsoft_oauth import get_default_microsoft_oauth_service
@@ -65,7 +67,9 @@ class PipelineOrchestrator:
         self.response_id: Optional[str] = None
         self._sequence = 0
         self._filler_task: Optional[asyncio.Task] = None
+        self._filler_turn_id: Optional[str] = None
         self._pending_confirmations: Dict[str, tuple[str, str]] = {}
+        self._speaking_started_at: float = 0.0
 
     async def _safe_send_json(self, data: dict):
         try:
@@ -177,8 +181,10 @@ class PipelineOrchestrator:
             detail=payload.get("detail"),
         ))
         if status == "requested":
-            await self._stop_tool_filler()
-            self._filler_task = asyncio.create_task(self._stream_tool_filler())
+            if getattr(self, "_filler_turn_id", None) != self.turn_id:
+                self._filler_turn_id = self.turn_id
+                await self._stop_tool_filler()
+                self._filler_task = asyncio.create_task(self._stream_tool_filler())
         elif status in {"completed", "failed"}:
             await self._stop_tool_filler()
             if status == "completed" and name == "web_search":
@@ -363,7 +369,13 @@ class PipelineOrchestrator:
             logger.error("VAD processing error: %s", exc)
             return
 
-        if self.state in ("SPEAKING", "PROCESSING") and is_speech:
+        if (
+            getattr(settings, "BARGE_IN_ENABLED", False)
+            and self.state == "SPEAKING"
+            and is_speech
+            and speech_prob >= 0.72
+            and (time.monotonic() - getattr(self, "_speaking_started_at", 0.0)) > 0.6
+        ):
             logger.info("Barge-in detected; interrupting agent speech.")
             await self.interrupt(preserve_vad=True)
 
@@ -412,14 +424,8 @@ class PipelineOrchestrator:
     async def generate_and_stream_response(self):
         try:
             generation_id = self.session.generation_id
-            await self._set_state("SPEAKING")
             self.response_id = str(uuid4())
-            await self._send_state("speaking")
-            await self._send_event(AudioStartEvent(
-                session_id=self._session_id(),
-                turn_id=self.turn_id,
-                response_id=self.response_id,
-            ))
+            started_speaking = False
 
             retrieved_context = []
             try:
@@ -454,11 +460,11 @@ class PipelineOrchestrator:
                 logger.warning("RAG retrieval failed; continuing without documents: %s", exc)
 
             bounded_history = self.conversation_history
-            if len(bounded_history) > 10:
+            if len(bounded_history) > 6:
                 if bounded_history[0].get("role") == "system":
-                    bounded_history = [bounded_history[0], *bounded_history[-9:]]
+                    bounded_history = [bounded_history[0], *bounded_history[-5:]]
                 else:
-                    bounded_history = bounded_history[-10:]
+                    bounded_history = bounded_history[-6:]
 
             llm_stream = self.llm.stream_response(
                 bounded_history,
@@ -476,10 +482,20 @@ class PipelineOrchestrator:
             full_assistant_response = ""
 
             async def token_collector():
-                nonlocal full_assistant_response
+                nonlocal full_assistant_response, started_speaking
                 async for token in llm_stream:
                     if await self.memory.is_cancelled(self.session.user_id, self._session_id(), generation_id):
                         raise asyncio.CancelledError
+                    if not started_speaking:
+                        started_speaking = True
+                        self._speaking_started_at = time.monotonic()
+                        await self._set_state("SPEAKING")
+                        await self._send_state("speaking")
+                        await self._send_event(AudioStartEvent(
+                            session_id=self._session_id(),
+                            turn_id=self.turn_id,
+                            response_id=self.response_id,
+                        ))
                     full_assistant_response += token
                     await self._send_event(ResponseTextDeltaEvent(
                         session_id=self._session_id(),
@@ -496,12 +512,13 @@ class PipelineOrchestrator:
                     break
                 await self._safe_send_bytes(audio_chunk)
 
-            if self.state == "SPEAKING":
-                await self._send_event(AudioEndEvent(
-                    session_id=self._session_id(),
-                    turn_id=self.turn_id,
-                    response_id=self.response_id,
-                ))
+            if self.state == "SPEAKING" or (self.state == "PROCESSING" and not started_speaking):
+                if started_speaking:
+                    await self._send_event(AudioEndEvent(
+                        session_id=self._session_id(),
+                        turn_id=self.turn_id,
+                        response_id=self.response_id,
+                    ))
                 if full_assistant_response.strip():
                     self.conversation_history.append({"role": "assistant", "content": full_assistant_response})
                     try:
@@ -561,6 +578,8 @@ class PipelineOrchestrator:
         if not preserve_vad:
             self.vad.reset()
             self.stt.reset_turn()
+        else:
+            self.vad.turn_detector.reset()
         await self._stop_tool_filler()
         await self._send_event(AudioFlushEvent(
             session_id=self._session_id(),
@@ -576,6 +595,11 @@ class PipelineOrchestrator:
         await self._stop_tool_filler()
         await self.stt.close()
         self.tts.cancel()
+        close_tts = getattr(self.tts, "close", None)
+        if callable(close_tts):
+            res = close_tts()
+            if inspect.isawaitable(res):
+                await res
         self.session.close()
         try:
             await self.memory.set_session_state(self.session.user_id, self._session_id(), state="closed", generation_id=self.session.generation_id)

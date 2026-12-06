@@ -112,7 +112,11 @@ async def runtime_capabilities():
     from backend.tools.registry import ToolRegistry
 
     active_groups = effective_tool_groups(settings)
-    active_tools = [d.tool.name for d in ToolRegistry(groups=active_groups).definitions] if settings.TOOLS_ENABLED else []
+    active_tools = (
+        [d.tool.name for d in ToolRegistry(groups=active_groups, core_only=getattr(settings, "CORE_TOOLS_ONLY", True)).definitions]
+        if settings.TOOLS_ENABLED
+        else []
+    )
     if settings.SERPER_API_KEY:
         web_search_mode = "serper_google"
     elif settings.GOOGLE_SEARCH_API_KEY and settings.GOOGLE_SEARCH_CX:

@@ -203,7 +203,7 @@ async def audio_websocket_endpoint(websocket: WebSocket):
                         break
                     event = parse_event(text_data, direction="client")
                     if (
-                        event.type not in {"hello", "audio_format", "ping", "audio_frame", "cancel", "flush", "tool_confirmation_response"}
+                        event.type not in {"hello", "audio_format", "ping", "audio_frame", "cancel", "flush", "tool_confirmation_response", "user_text"}
                         and event.generation_id
                         and event.generation_id != websocket.scope["voice_generation_id"]
                     ):

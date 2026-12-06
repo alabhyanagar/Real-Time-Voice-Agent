@@ -25,6 +25,7 @@
     fallback, quick demo prompts, RAG document uploader/manager, capabilities
     strip, and live OAuth popup status.
   - Added `demo_workspace/` fixtures and `scripts/start_demo.ps1` launcher.
+  - Switched default `GROQ_MODEL` to `openai/gpt-oss-120b` (`CORE_TOOLS_ONLY=true`, 15 core tools), added `BARGE_IN_ENABLED=false` + manual Stop Speaking button, tuned Deepgram STT to `language_hint=["en"]` (`eot_threshold=0.8`), added `get_weather` + `SERPER_API_KEY` + multi-redirect `web_fetch`, fixed Gmail `_mime_message` CRLF headers and compact `gmail_read`, and added `PROJECT_CONTEXT.md`.
 
 ## Previous snapshot — 2026-11-16
 
