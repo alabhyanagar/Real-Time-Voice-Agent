@@ -14,6 +14,7 @@ class TTSService:
         # Default verified premade voice ID (e.g. George "JBFqnCBsd6RMkjVDRZzb")
         self.voice_id = getattr(settings, "ELEVENLABS_VOICE_ID", "JBFqnCBsd6RMkjVDRZzb")
         self._cancelled = False
+        self._elevenlabs_disabled = False
         self._client: httpx.AsyncClient | None = None
 
     def _get_client(self) -> httpx.AsyncClient:
@@ -47,7 +48,7 @@ class TTSService:
             remainder = buf[even_len:]
 
     async def _stream_elevenlabs(self, text: str) -> AsyncGenerator[bytes, None]:
-        if not self.elevenlabs_api_key or self._cancelled:
+        if not self.elevenlabs_api_key or self._cancelled or self._elevenlabs_disabled:
             return
         url = f"https://api.elevenlabs.io/v1/text-to-speech/{self.voice_id}/stream?output_format=pcm_16000"
         headers = {"xi-api-key": self.elevenlabs_api_key, "Content-Type": "application/json", "Accept": "audio/pcm"}
@@ -55,6 +56,8 @@ class TTSService:
         client = self._get_client()
         async with client.stream("POST", url, headers=headers, json=payload) as response:
             if response.status_code != 200:
+                if response.status_code in {401, 402, 403}:
+                    self._elevenlabs_disabled = True
                 logger.warning("ElevenLabs returned %s", response.status_code)
                 return
             async for chunk in response.aiter_bytes(chunk_size=1024):
@@ -66,7 +69,7 @@ class TTSService:
     async def _stream_deepgram(self, text: str) -> AsyncGenerator[bytes, None]:
         if not self.deepgram_api_key or self._cancelled:
             return
-        url = "https://api.deepgram.com/v1/speak?model=aura-asteria-en&encoding=linear16&sample_rate=16000"
+        url = "https://api.deepgram.com/v1/speak?model=aura-orion-en&encoding=linear16&sample_rate=16000"
         headers = {"Authorization": f"Token {self.deepgram_api_key}", "Content-Type": "application/json"}
         client = self._get_client()
         async with client.stream("POST", url, headers=headers, json={"text": text}) as response:

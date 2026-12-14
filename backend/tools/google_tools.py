@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-import json
 import base64
+from difflib import SequenceMatcher
+import json
+from pathlib import Path
 import re
 from datetime import datetime, timezone
 from urllib.parse import quote
+from uuid import uuid4
 
 import httpx
 from langchain_core.tools import tool
@@ -29,6 +32,7 @@ CALENDAR_EVENTS_SCOPE = "https://www.googleapis.com/auth/calendar.events"
 DRIVE_METADATA_SCOPE = "https://www.googleapis.com/auth/drive.metadata.readonly"
 DRIVE_READ_SCOPE = "https://www.googleapis.com/auth/drive.readonly"
 DRIVE_FILE_SCOPE = "https://www.googleapis.com/auth/drive.file"
+CONTACTS_READ_SCOPE = "https://www.googleapis.com/auth/contacts.readonly"
 
 
 class GoogleWorkspaceService:
@@ -137,15 +141,209 @@ class GoogleWorkspaceService:
         payload = self._request("POST", "/gmail/v1/users/me/messages/send", scope=GMAIL_SEND_SCOPE, json_body={"raw": raw})
         return json.dumps({"message": payload, "sent_at": datetime.now(timezone.utc).isoformat()}, separators=(",", ":"))
 
-    def calendar_create(self, *, summary: str, start: str, end: str, calendar_id: str = "primary", description: str | None = None, attendees: list[str] | None = None) -> str:
+    def calendar_create(
+        self,
+        *,
+        summary: str,
+        start: str,
+        end: str,
+        calendar_id: str = "primary",
+        description: str | None = None,
+        attendees: list[str] | None = None,
+        add_google_meet: bool = True,
+    ) -> str:
         self._validate_time(start)
         self._validate_time(end)
         body = {"summary": self._bounded(summary, 300), "start": {"dateTime": start}, "end": {"dateTime": end}}
         if description:
             body["description"] = self._bounded(description, 4000)
         body["attendees"] = [{"email": email} for email in self._emails(attendees or [])]
-        payload = self._request("POST", f"/calendar/v3/calendars/{quote(calendar_id, safe='@._-')}/events", scope=CALENDAR_EVENTS_SCOPE, json_body=body)
-        return json.dumps({"event": payload, "created_at": datetime.now(timezone.utc).isoformat()}, separators=(",", ":"))
+        params = {}
+        if add_google_meet:
+            body["conferenceData"] = {
+                "createRequest": {
+                    "requestId": str(uuid4()),
+                    "conferenceSolutionKey": {"type": "hangoutsMeet"},
+                }
+            }
+            params["conferenceDataVersion"] = 1
+        payload = self._request(
+            "POST",
+            f"/calendar/v3/calendars/{quote(calendar_id, safe='@._-')}/events",
+            scope=CALENDAR_EVENTS_SCOPE,
+            params=params or None,
+            json_body=body,
+        )
+        return json.dumps(
+            {
+                "event": payload,
+                "meet_link": payload.get("hangoutLink"),
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            },
+            separators=(",", ":"),
+        )
+
+    @staticmethod
+    def _contact_match_score(query: str, fields: tuple[str, ...]) -> float:
+        """Score how closely a voice/text contact query matches local contact fields."""
+        needle = re.sub(r"[^a-z0-9]+", " ", (query or "").lower()).strip()
+        needle_compact = needle.replace(" ", "")
+        if not needle_compact:
+            return 0.0
+        needle_tokens = [tok for tok in needle.split() if len(tok) >= 2]
+        best = 0.0
+        for raw in fields:
+            field = re.sub(r"[^a-z0-9]+", " ", (raw or "").lower()).strip()
+            field_compact = field.replace(" ", "")
+            if not field_compact:
+                continue
+            if needle in field or needle_compact in field_compact:
+                return 1.0
+            full_ratio = SequenceMatcher(None, needle, field).ratio()
+            compact_ratio = SequenceMatcher(None, needle_compact, field_compact).ratio()
+            token_score = 0.0
+            field_tokens = [tok for tok in field.split() if len(tok) >= 2]
+            if needle_tokens and field_tokens:
+                per_token = [max(SequenceMatcher(None, nt, ft).ratio() for ft in field_tokens) for nt in needle_tokens]
+                if min(per_token) >= 0.45 and (sum(per_token) / len(per_token)) >= 0.68:
+                    token_score = sum(per_token) / len(per_token)
+            best = max(best, full_ratio, compact_ratio, token_score)
+        return best
+
+    @staticmethod
+    def _append_people_entries(entries: list[dict], contacts: list[dict], seen: set[str], source: str) -> None:
+        for entry in entries:
+            person = entry.get("person", entry) if isinstance(entry, dict) else {}
+            if not isinstance(person, dict):
+                continue
+            names = person.get("names") or []
+            emails = person.get("emailAddresses") or []
+            phones = person.get("phoneNumbers") or []
+            name = names[0].get("displayName", "") if names else ""
+            email = emails[0].get("value", "") if emails else ""
+            phone = phones[0].get("value", "") if phones else ""
+            key = (email or phone or name).lower()
+            if key and key not in seen:
+                seen.add(key)
+                contacts.append({"name": name, "email": email, "phone": phone, "source": source})
+
+    def contacts_search(self, *, query: str = "", max_results: int = 20) -> str:
+        """Search or list contacts across local workspace contacts.json, Google People API, and Gmail history."""
+        raw_query = (query or "").strip()
+        if len(raw_query) > 200:
+            raise GoogleToolError("Contact search query must contain 0-200 characters")
+        max_results = max(1, min(int(max_results or 20), 50))
+        needle = raw_query.lower()
+        list_all = needle in {"", "*", "all", "contacts", "list"}
+        contacts: list[dict] = []
+        seen: set[str] = set()
+
+        # 1. Local workspace contacts.json (list all or exact/fuzzy voice-typo match)
+        local_scored: list[tuple[float, dict]] = []
+        for raw_root in getattr(settings, "WORKSPACE_ROOTS", []) or []:
+            cfile = Path(raw_root) / "contacts.json"
+            if not cfile.exists():
+                continue
+            try:
+                loaded = json.loads(cfile.read_text(encoding="utf-8"))
+                if isinstance(loaded, list):
+                    for item in loaded:
+                        if not isinstance(item, dict):
+                            continue
+                        if list_all:
+                            local_scored.append((1.0, item))
+                            continue
+                        score = self._contact_match_score(
+                            raw_query,
+                            (
+                                str(item.get("name", "")),
+                                str(item.get("alias", "")),
+                                str(item.get("email", "")),
+                                str(item.get("phone", "")),
+                            ),
+                        )
+                        if score >= 0.68:
+                            local_scored.append((score, item))
+            except Exception:
+                pass
+        for _, item in sorted(local_scored, key=lambda pair: pair[0], reverse=True):
+            key = (item.get("email") or item.get("phone") or item.get("name") or "").lower()
+            if key and key not in seen:
+                seen.add(key)
+                contacts.append({
+                    "name": item.get("name", ""),
+                    "email": item.get("email", ""),
+                    "phone": item.get("phone", ""),
+                    "source": "local_contacts",
+                })
+
+        # 2. Google People API (connections list or My Contacts + Other Contacts search)
+        if self.access_token and CONTACTS_READ_SCOPE in self.granted_scopes:
+            client = self.client or httpx.Client(timeout=settings.GOOGLE_TIMEOUT_SECONDS)
+            close = self.client is None
+            try:
+                if list_all:
+                    resp = client.get(
+                        "https://people.googleapis.com/v1/people/me/connections",
+                        headers={"Authorization": f"Bearer {self.access_token}", "Accept": "application/json"},
+                        params={"pageSize": max_results, "personFields": "names,emailAddresses,phoneNumbers"},
+                    )
+                    if resp.status_code == 200:
+                        self._append_people_entries(resp.json().get("connections", []), contacts, seen, "google_contacts")
+                else:
+                    for endpoint in (
+                        "https://people.googleapis.com/v1/people:searchContacts",
+                        "https://people.googleapis.com/v1/otherContacts:search",
+                    ):
+                        if len(contacts) >= max_results:
+                            break
+                        resp = client.get(
+                            endpoint,
+                            headers={"Authorization": f"Bearer {self.access_token}", "Accept": "application/json"},
+                            params={"query": raw_query, "pageSize": min(max_results, 10), "readMask": "names,emailAddresses,phoneNumbers"},
+                        )
+                        if resp.status_code == 200:
+                            source = "google_contacts" if "people:searchContacts" in endpoint else "google_other_contacts"
+                            self._append_people_entries(resp.json().get("results", []), contacts, seen, source)
+            except Exception:
+                pass
+            finally:
+                if close:
+                    client.close()
+
+        # 3. Fallback: recent Gmail messages matching the person's name (with token fallback)
+        if not list_all and not contacts and self.access_token and GMAIL_READ_SCOPE in self.granted_scopes:
+            try:
+                queries = [raw_query]
+                tokens = [tok for tok in re.sub(r"[^a-z0-9]+", " ", needle).split() if len(tok) >= 3]
+                for tok in tokens:
+                    if tok not in queries:
+                        queries.append(tok)
+                for q in queries:
+                    if contacts:
+                        break
+                    search_res = json.loads(self.gmail_search(query=q, max_results=4))
+                    for item in search_res.get("items", []):
+                        msg = json.loads(self.gmail_read(message_id=item["id"], include_body=False)).get("message", {})
+                        for hdr in (msg.get("from", ""), msg.get("to", "")):
+                            if "@" in hdr and self._contact_match_score(raw_query, (hdr,)) >= 0.65:
+                                key = hdr.lower()
+                                if key not in seen:
+                                    seen.add(key)
+                                    contacts.append({"name": hdr, "email": hdr, "phone": "", "source": "gmail_history"})
+            except Exception:
+                pass
+
+        limited = contacts[:max_results]
+        return json.dumps(
+            {
+                "query": raw_query,
+                "total_count": len(limited),
+                "contacts": limited,
+                "retrieved_at": datetime.now(timezone.utc).isoformat(),
+            },
+            separators=(",", ":"),
+        )
 
     def calendar_update(self, *, event_id: str, summary: str | None = None, start: str | None = None, end: str | None = None, calendar_id: str = "primary") -> str:
         if not event_id or "/" in event_id:
@@ -226,14 +424,16 @@ class GoogleWorkspaceService:
     @classmethod
     def _mime_message(cls, *, to: str, subject: str, body: str, cc: str | None, bcc: str | None) -> str:
         cls._emails([to] + ([cc] if cc else []) + ([bcc] if bcc else []))
-        cls._bounded(subject, 300)
-        cls._bounded(body, 100_000)
-        lines = [f"To: {to}", f"Subject: {subject}", "Content-Type: text/plain; charset=utf-8"]
+        clean_subject = (subject or "").strip() or "(No subject)"
+        clean_body = body if (body and body.strip()) else "(No body)"
+        cls._bounded(clean_subject, 300)
+        cls._bounded(clean_body, 100_000)
+        lines = [f"To: {to}", f"Subject: {clean_subject}", "Content-Type: text/plain; charset=utf-8"]
         if cc:
             lines.insert(1, f"Cc: {cc}")
         if bcc:
             lines.insert(1, f"Bcc: {bcc}")
-        return base64.urlsafe_b64encode(("\r\n".join(lines) + "\r\n\r\n" + body).encode()).decode().rstrip("=")
+        return base64.urlsafe_b64encode(("\r\n".join(lines) + "\r\n\r\n" + clean_body).encode()).decode().rstrip("=")
 
     @staticmethod
     def _validate_time(value: str) -> None:
@@ -292,9 +492,31 @@ def google_gmail_send(to: str, subject: str, body: str, cc: str | None = None, b
 
 
 @tool
-def google_calendar_create(summary: str, start: str, end: str, calendar_id: str = "primary", description: str | None = None, attendees: list[str] | None = None) -> str:
-    """Create a Calendar event; always confirmation-gated by the executor."""
-    return GoogleWorkspaceService(granted_scopes={CALENDAR_EVENTS_SCOPE}).calendar_create(summary=summary, start=start, end=end, calendar_id=calendar_id, description=description, attendees=attendees)
+def google_calendar_create(
+    summary: str,
+    start: str,
+    end: str,
+    calendar_id: str = "primary",
+    description: str | None = None,
+    attendees: list[str] | None = None,
+    add_google_meet: bool = True,
+) -> str:
+    """Create a Google Calendar event (with an automatic Google Meet video link by default); always confirmation-gated."""
+    return GoogleWorkspaceService(granted_scopes={CALENDAR_EVENTS_SCOPE}).calendar_create(
+        summary=summary,
+        start=start,
+        end=end,
+        calendar_id=calendar_id,
+        description=description,
+        attendees=attendees,
+        add_google_meet=add_google_meet,
+    )
+
+
+@tool
+def google_contacts_search(query: str = "", max_results: int = 20) -> str:
+    """Look up a contact's email address or phone number by name, or pass empty query to list all contacts."""
+    return GoogleWorkspaceService().contacts_search(query=query, max_results=max_results)
 
 
 @tool

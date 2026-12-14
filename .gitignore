@@ -1,96 +1,94 @@
-# Byte-compiled / optimized / DLL files
-__pycache__/
-*.py[cod]
-*$py.class
+# ===================================================================
+# Real-Time Voice Agent - Git Ignore Rules
+# ===================================================================
 
-# C extensions
-*.so
-
-# Distribution / packaging
-bin/
-build/
-develop-eggs/
-dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
-share/python-wheels/
-*.egg-info/
-.installed.cfg
-*.egg
-MANIFEST
-
-# Installer logs
-pip-log.txt
-pip-delete-this-directory.txt
-
-# Unit test / coverage reports
-htmlcov/
-.tox/
-.nox/
-.coverage
-.coverage.*
-.cache
-nosetests.xml
-coverage.xml
-*.cover
-*.py,cover
-.hypothesis/
-.pytest_cache/
-cover/
-
-# Environments & Local Secrets
+# -------------------------------------------------------------------
+# Python / Virtual Environment
+# -------------------------------------------------------------------
+venv/
 .env
 .env.*
-.claude/
-download.png
-!.env.example
-venv/
-ENV/
-env/
-.venv/
-venv_broken_*/
+*.pyc
+__pycache__/
+*.pyo
+*.pyd
+.pytest_cache/
+.coverage
+coverage.xml
+htmlcov/
+.tox/
+*.egg-info/
+dist/
+build/
+*.egg
 
-# IDEs and Editors
-.vscode/
+# -------------------------------------------------------------------
+# IDE / Editor
+# -------------------------------------------------------------------
 .idea/
+.vscode/
 *.swp
 *.swo
+*~
+.DS_Store
+Thumbs.db
 
-# Local runtime data, sqlite databases, and trash
+# -------------------------------------------------------------------
+# Local Data / Credentials (NEVER COMMIT)
+# -------------------------------------------------------------------
 data/
 *.sqlite3
 *.db
-.voice_agent_trash/
-backups/
-*.tar.gz
-
-# Certificates and keys
-cert_data/
-*.pem
 *.key
+*.pem
 *.crt
+secrets/
+*.secret
 
-# Node and Desktop build outputs
+# -------------------------------------------------------------------
+# Logs
+# -------------------------------------------------------------------
+*.log
+logs/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# -------------------------------------------------------------------
+# OS / Build Artifacts
+# -------------------------------------------------------------------
+*.so
+*.dylib
+*.dll
+
+# -------------------------------------------------------------------
+# Generated / Tool Output
+# -------------------------------------------------------------------
+graphify-out/
+*.manifest
 node_modules/
-desktop/node_modules/
-desktop/dist/
 
-# Android build outputs & local secrets
+# -------------------------------------------------------------------
+# Test Artifacts
+# -------------------------------------------------------------------
+*.prof
+*.coverage
+
+# -------------------------------------------------------------------
+# Local Config Overrides
+# -------------------------------------------------------------------
+local_settings.py
+config.local.yaml
+
+# -------------------------------------------------------------------
+# Project-Specific Local Files
+# -------------------------------------------------------------------
+.claude/
+*.png
+*.jpg
+*.jpeg
+*.gif
+demo_workspace/
 android/.gradle/
 android/build/
 android/app/build/
-android/local.properties
-*.keystore
-*.jks
-
-# OS files
-.DS_Store
-Thumbs.db
-desktop.ini

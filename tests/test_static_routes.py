@@ -44,6 +44,15 @@ class StaticRoutesTests(unittest.TestCase):
         self.assertIn("connected", data)
         self.assertIsInstance(data["scopes"], list)
 
+    def test_app_modular_handles_audio_flush_before_generation_filter(self):
+        response = self.client.get("/static/app_modular.js")
+        self.assertEqual(response.status_code, 200)
+        js = response.text
+        self.assertLess(
+            js.index("if (data.type === 'audio_flush')"),
+            js.index("if (protocol && !protocol.accepts(data))"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

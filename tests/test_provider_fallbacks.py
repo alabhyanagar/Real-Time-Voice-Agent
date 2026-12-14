@@ -63,6 +63,67 @@ class ProviderFallbackTests(unittest.TestCase):
         self.assertEqual(secondary_tts.state, CircuitState.CLOSED)
 
 
+def test_llm_stream_response_retries_once_on_rate_limit(monkeypatch):
+    import asyncio
+    from backend.services.llm_service import LLMService
+
+    svc = LLMService.__new__(LLMService)
+    svc.tools_enabled = False
+    attempts = {"count": 0}
+
+    class _FakeGraph:
+        async def astream(self, *args, **kwargs):
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise RuntimeError("Error code: 429 - rate_limit_exceeded")
+            yield "Recovered response"
+
+    async def _fast_sleep(_):
+        return None
+
+    svc.graph = _FakeGraph()
+    monkeypatch.setattr(asyncio, "sleep", _fast_sleep)
+
+    async def _collect():
+        return [chunk async for chunk in svc.stream_response([{"role": "user", "content": "hi"}])]
+
+    chunks = asyncio.run(_collect())
+    assert attempts["count"] == 2
+    assert chunks == ["Recovered response"]
+
+
+def test_voice_agent_graph_stops_cleanly_after_failed_tool_limit():
+    import asyncio
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langchain_core.tools import tool
+    from backend.llm.graph import VoiceAgentGraph
+    from backend.tools.registry import ToolDefinition
+
+    @tool
+    def always_fail(x: str = "") -> str:
+        """Always raise a validation error."""
+        raise ValueError("bad input")
+
+    class _LoopingToolModel(GenericFakeChatModel):
+        def bind_tools(self, tools, **kwargs):
+            tool_calls = [
+                AIMessage(content="", tool_calls=[{"name": "always_fail", "args": {"x": ""}, "id": f"c{i}"}])
+                for i in range(6)
+            ]
+            return GenericFakeChatModel(messages=iter(tool_calls))
+
+    model = _LoopingToolModel(messages=iter([AIMessage(content="Stopped cleanly after tool errors.")]))
+    graph = VoiceAgentGraph(
+        model=model,
+        tools=[always_fail],
+        tool_definitions=[ToolDefinition(always_fail, group="safe")],
+        max_tool_calls=2,
+    )
+    messages = asyncio.run(graph.ainvoke([HumanMessage(content="try failing")]))
+    assert messages[-1].content == "Stopped cleanly after tool errors."
+
+
 if __name__ == "__main__":
     unittest.main()
 

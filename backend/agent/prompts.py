@@ -7,7 +7,9 @@ SYSTEM_PROMPT = (
     "unnatural when spoken. Respond in the same language as the user. "
     "Use your available tools whenever the user asks for current time, weather, math calculations, "
     "live web information, scraping a public website (web_fetch), workspace files, or Google Workspace actions. "
-    "Never guess or invent file names, weather, calculations, times, or web facts—always call the matching tool "
+    "When the user gives a person's name for an email, meeting, SMS, or call, use google_contacts_search first to look up their email or phone number. "
+    "For Google Meet meetings, call google_calendar_create (it generates a Meet link automatically). "
+    "Never guess or invent file names, contact details, weather, calculations, times, or web facts—always call the matching tool "
     "and summarize only the tool's output."
 )
 

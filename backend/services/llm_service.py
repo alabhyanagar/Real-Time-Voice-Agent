@@ -1,4 +1,5 @@
 """Streaming LLM service backed by LangChain and a LangGraph boundary."""
+import asyncio
 import logging
 from collections.abc import AsyncGenerator
 from backend.core.config import settings
@@ -23,6 +24,11 @@ def effective_tool_groups(config=settings) -> list[str]:
         or getattr(config, "GOOGLE_ACCESS_TOKEN", "")
     )
     has_workspace = bool(getattr(config, "WORKSPACE_ROOTS", None))
+    has_telephony = bool(
+        getattr(config, "TWILIO_ACCOUNT_SID", "")
+        and getattr(config, "TWILIO_AUTH_TOKEN", "")
+        and getattr(config, "TWILIO_FROM_NUMBER", "")
+    )
     for group in getattr(config, "TOOL_GROUPS", []):
         normalized = str(group).strip().lower()
         if not normalized:
@@ -30,6 +36,8 @@ def effective_tool_groups(config=settings) -> list[str]:
         if normalized == "google" and not has_google:
             continue
         if normalized == "workspace" and not has_workspace:
+            continue
+        if normalized == "telephony" and not has_telephony:
             continue
         groups.append(normalized)
     return groups
@@ -71,44 +79,60 @@ class LLMService:
         retrieved_context: list[dict] | None = None,
     ) -> AsyncGenerator[str, None]:
         """Yield text chunks from the configured LangChain chat model."""
-        try:
-            if self.tools_enabled:
-                state = make_initial_state(
-                    conversation_history,
-                    session_id=session_id,
-                    user_id=user_id,
-                    turn_id=turn_id,
-                    generation_id=generation_id,
-                    retrieved_context=retrieved_context,
-                )
-                async for chunk in self.graph.astream(
-                    to_langchain_messages(state),
-                    session_id=session_id,
-                    user_id=user_id,
-                    turn_id=turn_id,
-                    generation_id=generation_id,
-                    granted_scopes=(
-                        (granted_scopes or frozenset())
-                        | get_default_google_oauth_service().scopes_for_user(user_id)
-                        | get_default_microsoft_oauth_service().scopes_for_user(user_id)
-                    ),
-                ):
-                    text = self._text_content(getattr(chunk, "content", chunk))
-                    if text:
-                        yield text
-            else:
-                async for text in self.graph.astream(
-                    conversation_history,
-                    session_id=session_id,
-                    user_id=user_id,
-                    turn_id=turn_id,
-                    generation_id=generation_id,
-                    retrieved_context=retrieved_context,
-                ):
-                    yield text
-        except Exception as exc:
-            logger.error("Error streaming response from %s: %s", settings.LLM_PROVIDER, exc)
-            yield "I encountered an error processing your request."
+        yielded_any = False
+        for attempt in range(2):
+            try:
+                if self.tools_enabled:
+                    state = make_initial_state(
+                        conversation_history,
+                        session_id=session_id,
+                        user_id=user_id,
+                        turn_id=turn_id,
+                        generation_id=generation_id,
+                        retrieved_context=retrieved_context,
+                    )
+                    async for chunk in self.graph.astream(
+                        to_langchain_messages(state),
+                        session_id=session_id,
+                        user_id=user_id,
+                        turn_id=turn_id,
+                        generation_id=generation_id,
+                        granted_scopes=(
+                            (granted_scopes or frozenset())
+                            | get_default_google_oauth_service().scopes_for_user(user_id)
+                            | get_default_microsoft_oauth_service().scopes_for_user(user_id)
+                        ),
+                    ):
+                        text = self._text_content(getattr(chunk, "content", chunk))
+                        if text:
+                            yielded_any = True
+                            yield text
+                else:
+                    async for text in self.graph.astream(
+                        conversation_history,
+                        session_id=session_id,
+                        user_id=user_id,
+                        turn_id=turn_id,
+                        generation_id=generation_id,
+                        retrieved_context=retrieved_context,
+                    ):
+                        if text:
+                            yielded_any = True
+                            yield text
+                return
+            except Exception as exc:
+                err_lower = str(exc).lower()
+                is_rate_limit = "429" in err_lower or "rate_limit" in err_lower
+                if attempt == 0 and not yielded_any and is_rate_limit:
+                    logger.warning("LLM stream hit rate limit; retrying once after 1.8s.")
+                    await asyncio.sleep(1.8)
+                    continue
+                logger.error("Error streaming response from %s: %s", settings.LLM_PROVIDER, exc)
+                if is_rate_limit:
+                    yield "I hit a temporary rate limit with the language model. Please wait two seconds and try again."
+                else:
+                    yield "I encountered an error processing your request."
+                return
 
     async def resolve_tool_confirmation(self, confirmation_id: str, approved: bool, *, session_id: str, user_id: str, turn_id: str, generation_id: str) -> ToolResult | None:
         """Resume or reject a pending executor confirmation for this session."""

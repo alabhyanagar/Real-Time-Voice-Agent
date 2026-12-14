@@ -36,15 +36,33 @@ class VADService:
             with cls._model_lock:
                 if cls._model_cache is None:
                     torch.set_num_threads(1)
+                    model_loaded = False
+                    # Try silero_vad package first (preferred, no torch.hub dependency)
                     try:
                         from silero_vad import load_silero_vad
                         cls._model_cache = load_silero_vad()
                         cls._utils_cache = ()
-                    except Exception:
-                        cls._model_cache, cls._utils_cache = torch.hub.load(
-                            repo_or_dir="snakers4/silero-vad", model="silero_vad",
-                            force_reload=False, trust_repo=True, skip_validation=True
-                        )
+                        model_loaded = True
+                        logger.info("Silero VAD loaded from silero_vad package.")
+                    except ImportError:
+                        logger.debug("silero_vad package not available, trying torch.hub")
+                    except Exception as e:
+                        logger.warning("Failed to load from silero_vad package: %s", e)
+                    
+                    # Fallback to torch.hub if package not available
+                    if not model_loaded:
+                        try:
+                            cls._model_cache, cls._utils_cache = torch.hub.load(
+                                repo_or_dir="snakers4/silero-vad", model="silero_vad",
+                                force_reload=False, trust_repo=True, skip_validation=True
+                            )
+                            model_loaded = True
+                            logger.info("Silero VAD loaded from torch.hub.")
+                        except Exception as e:
+                            logger.error("Failed to load Silero VAD from torch.hub: %s", e)
+                    
+                    if not model_loaded:
+                        raise RuntimeError("Could not load Silero VAD model from any source")
             logger.info("Silero VAD model preloaded successfully.")
             return True
         except Exception as e:

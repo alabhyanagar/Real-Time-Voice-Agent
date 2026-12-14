@@ -226,6 +226,14 @@ function handleServerMessage(data) {
         }
         return;
     }
+    if (data.type === 'audio_flush') {
+        protocol?.generationChanged(data.generation_id);
+        audio.flush();
+        currentResponse = null;
+        currentTranscript = null;
+        setVisualState('interrupted');
+        return;
+    }
     if (protocol && !protocol.accepts(data)) return;
     if (data.type === 'state') {
         state.setState(data.state);
@@ -238,13 +246,6 @@ function handleServerMessage(data) {
     }
     if (data.type === 'response_text_delta') {
         renderResponse(data.text, data.is_final);
-        return;
-    }
-    if (data.type === 'audio_flush') {
-        protocol?.generationChanged(data.generation_id);
-        audio.flush();
-        currentResponse = null;
-        setVisualState('interrupted');
         return;
     }
     if (data.type === 'tool_status') {
@@ -447,7 +448,7 @@ async function loadCapabilities() {
             const pills = [
                 `LLM: ${cap.llm_model || cap.llm_provider}`,
                 `Tools: ${cap.tools_enabled ? `${cap.active_tools.length} active` : 'off'}`,
-                `Search: ${cap.web_search_mode === 'brave' ? 'Brave' : 'DuckDuckGo'}`,
+                `Search: ${cap.web_search_mode === 'brave' ? 'Brave' : cap.web_search_mode === 'serper_google' ? 'Serper + Google' : 'DuckDuckGo'}`,
             ];
             capabilitiesStrip.replaceChildren(...pills.map((label) => {
                 const span = document.createElement('span');
@@ -514,6 +515,7 @@ if (googleConnectBtn) {
             'https://www.googleapis.com/auth/calendar.readonly',
             'https://www.googleapis.com/auth/calendar.events',
             'https://www.googleapis.com/auth/gmail.send',
+            'https://www.googleapis.com/auth/contacts.readonly',
         ].join(' ');
         const popup = window.open(`/api/v1/oauth/google/start?scopes=${encodeURIComponent(scopes)}&redirect=true`, '_blank', 'width=520,height=680');
         if (popup) {

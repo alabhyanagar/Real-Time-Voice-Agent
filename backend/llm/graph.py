@@ -107,9 +107,11 @@ class VoiceAgentGraph:
             call_id = call.get("id", name)
             definition = self.tool_definitions.get(name)
             if definition is None:
+                tool_call_count += 1
                 content = f"Tool '{name}' is not registered."
                 await self._emit_tool_event({"tool_name": name, "call_id": call_id, "status": "failed", "detail": content})
             elif tool_call_count >= self.max_tool_calls:
+                tool_call_count += 1
                 content = "The tool call limit for this turn has been reached."
                 await self._emit_tool_event({"tool_name": name, "call_id": call_id, "status": "failed", "detail": content})
             else:
@@ -142,12 +144,13 @@ class VoiceAgentGraph:
                     else:
                         resumed = await self.executor.reject_confirmation(result.confirmation_id or "", context)
                     self._last_confirmation_result = resumed
+                    tool_call_count += 1
                     if resumed.status == "success":
-                        tool_call_count += 1
                         content = str(resumed.output)
                     else:
                         content = resumed.error_message or "The requested tool action was not completed."
                 else:
+                    tool_call_count += 1
                     content = result.error_message or "Tool execution failed."
             if len(content) > 5_000:
                 content = content[:5_000] + "... [truncated]"
@@ -157,9 +160,10 @@ class VoiceAgentGraph:
 
     async def _respond(self, state: VoiceAgentState, config: RunnableConfig) -> dict[str, list[BaseMessage]]:
         token_queue = (config.get("configurable") or {}).get("_token_queue")
-        if token_queue is not None and hasattr(self.bound_model, "astream"):
+        active_model = self.model if int(state.get("tool_call_count", 0)) >= self.max_tool_calls else self.bound_model
+        if token_queue is not None and hasattr(active_model, "astream"):
             full = None
-            async for chunk in self.bound_model.astream(state["messages"]):
+            async for chunk in active_model.astream(state["messages"]):
                 full = chunk if full is None else full + chunk
                 if not getattr(chunk, "tool_call_chunks", None) and not getattr(full, "tool_calls", None):
                     text = self._extract_text(getattr(chunk, "content", ""))
@@ -167,7 +171,7 @@ class VoiceAgentGraph:
                         await token_queue.put(text)
             if full is not None:
                 return {"messages": [full]}
-        response = await self.bound_model.ainvoke(state["messages"])
+        response = await active_model.ainvoke(state["messages"])
         return {"messages": [response]}
 
     async def ainvoke(

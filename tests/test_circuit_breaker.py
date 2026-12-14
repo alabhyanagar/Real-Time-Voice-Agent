@@ -7,7 +7,6 @@ Unit tests for backend/core/circuit_breaker.py:
   - Half-open probe success and failure
   - Registry management and resets
 """
-import time
 from backend.core.circuit_breaker import (
     CircuitBreaker,
     CircuitState,
@@ -49,7 +48,10 @@ def test_success_resets_consecutive_failures_in_closed_state():
     assert cb.state == CircuitState.CLOSED
 
 
-def test_half_open_recovery_transition():
+def test_half_open_recovery_transition(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr("backend.core.circuit_breaker.time.monotonic", lambda: clock[0])
+
     cb = CircuitBreaker(
         "test-provider",
         failure_threshold=2,
@@ -60,7 +62,7 @@ def test_half_open_recovery_transition():
     cb.record_failure()
     assert cb.state == CircuitState.OPEN
 
-    time.sleep(0.06)  # wait for recovery timeout
+    clock[0] += 0.06  # advance past recovery timeout deterministically
     assert cb.state == CircuitState.HALF_OPEN
     assert cb.allow_request() is True
 
@@ -69,7 +71,10 @@ def test_half_open_recovery_transition():
     assert cb.state == CircuitState.CLOSED
 
 
-def test_half_open_probe_failure_returns_to_open():
+def test_half_open_probe_failure_returns_to_open(monkeypatch):
+    clock = [200.0]
+    monkeypatch.setattr("backend.core.circuit_breaker.time.monotonic", lambda: clock[0])
+
     cb = CircuitBreaker(
         "test-provider",
         failure_threshold=2,
@@ -80,7 +85,7 @@ def test_half_open_probe_failure_returns_to_open():
     cb.record_failure()
     assert cb.state == CircuitState.OPEN
 
-    time.sleep(0.06)
+    clock[0] += 0.06
     assert cb.state == CircuitState.HALF_OPEN
 
     # Probe fails -> immediately back to OPEN

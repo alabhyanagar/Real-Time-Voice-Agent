@@ -172,3 +172,10 @@ def test_effective_tool_groups_prunes_unconfigured_providers(monkeypatch):
     assert "web" in groups
     assert "workspace" not in groups
     assert "google" not in groups
+    assert "telephony" not in groups
+
+    monkeypatch.setattr(config.settings, "TOOL_GROUPS", ["safe", "telephony"])
+    monkeypatch.setattr(config.settings, "TWILIO_ACCOUNT_SID", "AC123")
+    monkeypatch.setattr(config.settings, "TWILIO_AUTH_TOKEN", "auth123")
+    monkeypatch.setattr(config.settings, "TWILIO_FROM_NUMBER", "+14155550100")
+    assert "telephony" in effective_tool_groups(config.settings)

@@ -24,6 +24,7 @@ from .google_tools import (
     google_calendar_freebusy,
     google_calendar_list,
     google_calendar_update,
+    google_contacts_search,
     google_drive_create,
     google_drive_delete,
     google_drive_read,
@@ -106,6 +107,9 @@ class ToolRegistry:
         "google_gmail_send",
         "google_calendar_list",
         "google_calendar_create",
+        "google_contacts_search",
+        "sms_send",
+        "call_place",
     })
 
     def __init__(
@@ -138,10 +142,11 @@ class ToolRegistry:
             ToolDefinition(google_gmail_read, required_scopes=(GMAIL_READ_SCOPE,), timeout_seconds=15.0, rate_limit=30, group="google"),
             ToolDefinition(google_gmail_summarize, required_scopes=(GMAIL_READ_SCOPE,), timeout_seconds=15.0, rate_limit=20, group="google"),
             ToolDefinition(google_calendar_list, required_scopes=(CALENDAR_READ_SCOPE,), timeout_seconds=15.0, rate_limit=30, group="google"),
+            ToolDefinition(google_contacts_search, timeout_seconds=15.0, rate_limit=30, group="google"),
             ToolDefinition(google_calendar_freebusy, required_scopes=(CALENDAR_FREEBUSY_SCOPE,), timeout_seconds=15.0, rate_limit=30, group="google"),
             ToolDefinition(google_calendar_draft, risk_level="medium", requires_confirmation=True, required_scopes=(CALENDAR_EVENTS_SCOPE,), timeout_seconds=10.0, rate_limit=20, group="google"),
             ToolDefinition(google_gmail_draft, risk_level="medium", requires_confirmation=True, required_scopes=(GMAIL_COMPOSE_SCOPE,), timeout_seconds=15.0, rate_limit=10, group="google"),
-            ToolDefinition(google_gmail_send, risk_level="high", requires_confirmation=True, required_scopes=(GMAIL_SEND_SCOPE,), timeout_seconds=15.0, rate_limit=5, group="google"),
+            ToolDefinition(google_gmail_send, risk_level="high", requires_confirmation=True, required_scopes=(GMAIL_SEND_SCOPE,), timeout_seconds=15.0, rate_limit=15, group="google"),
             ToolDefinition(google_calendar_create, risk_level="medium", requires_confirmation=True, required_scopes=(CALENDAR_EVENTS_SCOPE,), timeout_seconds=15.0, rate_limit=10, group="google"),
             ToolDefinition(google_calendar_update, risk_level="medium", requires_confirmation=True, required_scopes=(CALENDAR_EVENTS_SCOPE,), timeout_seconds=15.0, rate_limit=10, group="google"),
             ToolDefinition(google_calendar_cancel, risk_level="high", requires_confirmation=True, required_scopes=(CALENDAR_EVENTS_SCOPE,), timeout_seconds=15.0, rate_limit=5, group="google"),

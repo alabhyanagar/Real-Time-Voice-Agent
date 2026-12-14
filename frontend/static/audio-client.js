@@ -21,13 +21,15 @@ export class AudioClient {
     async ensurePlayback() {
         const AudioContextClass = window.AudioContext || window.webkitAudioContext;
         if (!this.context) {
-            this.context = new AudioContextClass({ sampleRate: 16000 });
+            // Use browser's native sample rate; the worklet will resample to 16kHz
+            this.context = new AudioContextClass();
         }
         if (this.context.state === 'suspended') {
             await this.context.resume();
         }
         if (!this.playback && window.VoicePlaybackQueue) {
-            this.playback = new window.VoicePlaybackQueue(this.context, 16000);
+            // VoicePlaybackQueue will handle resampling if needed
+            this.playback = new window.VoicePlaybackQueue(this.context, this.context.sampleRate);
         }
     }
 

@@ -119,10 +119,23 @@ class PipelineOrchestrator:
         if target:
             try:
                 self.session.transition(target)
-            except ValueError:
-                # A protocol event should never be lost because a provider returned
-                # late; force the authoritative state for recovery paths.
-                self.session.state = target
+            except ValueError as exc:
+                # Log the invalid transition but don't force it - this indicates a bug
+                # that should be fixed rather than masked. Only allow specific
+                # recovery transitions that are known to be safe.
+                logger.warning(
+                    "Invalid state transition %s -> %s: %s. "
+                    "This may indicate a race condition or logic error.",
+                    self.session.state, target, exc
+                )
+                # Only force transition for known recovery paths
+                if target == SessionState.LISTENING and self.session.state in (
+                    SessionState.ERROR, SessionState.INTERRUPTING
+                ):
+                    self.session.state = target
+                else:
+                    # Re-raise for unexpected transitions to surface the bug
+                    raise
         try:
             await self.memory.set_session_state(
                 self.session.user_id,
@@ -221,25 +234,43 @@ class PipelineOrchestrator:
         else:
             turn_id, generation_id = self.turn_id, self.session.generation_id
 
-        if hasattr(self.llm, "resolve_tool_confirmation_with_summary"):
-            result, summary = await self.llm.resolve_tool_confirmation_with_summary(
-                confirmation_id,
-                approved,
-                session_id=self._session_id(),
-                user_id=self.session.user_id,
-                turn_id=turn_id,
-                generation_id=generation_id,
-            )
-        else:
-            result = await self.llm.resolve_tool_confirmation(
-                confirmation_id,
-                approved,
-                session_id=self._session_id(),
-                user_id=self.session.user_id,
-                turn_id=turn_id,
-                generation_id=generation_id,
-            )
-            summary = ""
+        result = None
+        summary = ""
+        for attempt in range(2):
+            try:
+                if hasattr(self.llm, "resolve_tool_confirmation_with_summary"):
+                    result, summary = await self.llm.resolve_tool_confirmation_with_summary(
+                        confirmation_id,
+                        approved,
+                        session_id=self._session_id(),
+                        user_id=self.session.user_id,
+                        turn_id=turn_id,
+                        generation_id=generation_id,
+                    )
+                else:
+                    result = await self.llm.resolve_tool_confirmation(
+                        confirmation_id,
+                        approved,
+                        session_id=self._session_id(),
+                        user_id=self.session.user_id,
+                        turn_id=turn_id,
+                        generation_id=generation_id,
+                    )
+                    summary = ""
+                break
+            except Exception as exc:
+                if attempt == 0 and ("429" in str(exc) or "rate_limit" in str(exc).lower()):
+                    logger.warning("Confirmation summary hit rate limit; retrying once after 1.5s.")
+                    await asyncio.sleep(1.5)
+                    continue
+                logger.error("Confirmation resolution failed: %s", exc)
+                fallback = (
+                    "The action ran, though the assistant hit a temporary rate limit while summarizing."
+                    if approved
+                    else "The action was cancelled."
+                )
+                await self._speak_text(fallback, turn_id=turn_id)
+                return
         if result is None:
             await self._send_event(ErrorEvent(session_id=self._session_id(), turn_id=turn_id, code="TOOLS_DISABLED", message="Tool execution is disabled."))
             return
@@ -258,6 +289,10 @@ class PipelineOrchestrator:
         active_turn_id = turn_id or self.turn_id
         self.response_id = str(uuid4())
         try:
+            # Transition through PROCESSING if coming from LISTENING (valid: LISTENING -> PROCESSING -> SPEAKING)
+            if self.state == "LISTENING":
+                await self._set_state("PROCESSING")
+                await self._send_state("processing")
             await self._set_state("SPEAKING")
             await self._send_state("speaking")
             await self._send_event(AudioStartEvent(
@@ -391,35 +426,39 @@ class PipelineOrchestrator:
             is_final=is_final,
         ))
 
-        if is_final and text.strip() and self.state == "LISTENING":
-            self.turn_id = self.session.begin_turn()
-            allowed, quota_warning = await quota_manager.check_turn(self.session.user_id)
-            if not allowed:
-                await self._send_event(ErrorEvent(
-                    session_id=self._session_id(),
-                    turn_id=self.turn_id,
-                    code="QUOTA_EXCEEDED",
-                    message=quota_warning,
-                    retryable=False,
-                ))
-                await self._set_state("LISTENING")
-                await self._send_state("listening")
-                return
-            await self._set_state("PROCESSING")
-            await self._send_state("processing")
-            self.conversation_history.append({"role": "user", "content": text})
-            try:
-                await self.memory.append_turn(
-                    self.session.user_id,
-                    self._session_id(),
-                    role="user",
-                    content=text,
-                    turn_id=self.turn_id,
-                    metadata={"generation_id": self.session.generation_id},
-                )
-            except Exception as exc:
-                logger.warning("User turn could not be persisted to conversation memory: %s", exc)
-            self.current_task = asyncio.create_task(self.generate_and_stream_response())
+        if is_final and text.strip():
+            if self.state in ("PROCESSING", "INTERRUPTING", "ERROR"):
+                await self.interrupt(preserve_vad=True)
+                self.accumulated_transcript = text
+            if self.state == "LISTENING":
+                self.turn_id = self.session.begin_turn()
+                allowed, quota_warning = await quota_manager.check_turn(self.session.user_id)
+                if not allowed:
+                    await self._send_event(ErrorEvent(
+                        session_id=self._session_id(),
+                        turn_id=self.turn_id,
+                        code="QUOTA_EXCEEDED",
+                        message=quota_warning,
+                        retryable=False,
+                    ))
+                    await self._set_state("LISTENING")
+                    await self._send_state("listening")
+                    return
+                await self._set_state("PROCESSING")
+                await self._send_state("processing")
+                self.conversation_history.append({"role": "user", "content": text})
+                try:
+                    await self.memory.append_turn(
+                        self.session.user_id,
+                        self._session_id(),
+                        role="user",
+                        content=text,
+                        turn_id=self.turn_id,
+                        metadata={"generation_id": self.session.generation_id},
+                    )
+                except Exception as exc:
+                    logger.warning("User turn could not be persisted to conversation memory: %s", exc)
+                self.current_task = asyncio.create_task(self.generate_and_stream_response())
 
     async def generate_and_stream_response(self):
         try:
@@ -460,11 +499,11 @@ class PipelineOrchestrator:
                 logger.warning("RAG retrieval failed; continuing without documents: %s", exc)
 
             bounded_history = self.conversation_history
-            if len(bounded_history) > 6:
+            if len(bounded_history) > 4:
                 if bounded_history[0].get("role") == "system":
-                    bounded_history = [bounded_history[0], *bounded_history[-5:]]
+                    bounded_history = [bounded_history[0], *bounded_history[-3:]]
                 else:
-                    bounded_history = bounded_history[-6:]
+                    bounded_history = bounded_history[-4:]
 
             llm_stream = self.llm.stream_response(
                 bounded_history,
@@ -519,6 +558,22 @@ class PipelineOrchestrator:
                         turn_id=self.turn_id,
                         response_id=self.response_id,
                     ))
+                else:
+                    # No tokens were generated (empty response), but we need to transition
+                    # through SPEAKING state to satisfy the state machine (PROCESSING -> SPEAKING -> LISTENING)
+                    await self._set_state("SPEAKING")
+                    await self._send_state("speaking")
+                    await self._send_event(AudioStartEvent(
+                        session_id=self._session_id(),
+                        turn_id=self.turn_id,
+                        response_id=self.response_id,
+                    ))
+                    # Immediately end since there's no audio
+                    await self._send_event(AudioEndEvent(
+                        session_id=self._session_id(),
+                        turn_id=self.turn_id,
+                        response_id=self.response_id,
+                    ))
                 if full_assistant_response.strip():
                     self.conversation_history.append({"role": "assistant", "content": full_assistant_response})
                     try:
@@ -558,6 +613,13 @@ class PipelineOrchestrator:
             ))
             await self._set_state("LISTENING")
             await self._send_state("listening")
+        finally:
+            if (
+                getattr(self, "current_task", None) is asyncio.current_task()
+                and self.state not in ("LISTENING", "INTERRUPTING")
+            ):
+                await self._set_state("LISTENING")
+                await self._send_state("listening")
 
     async def interrupt(self, preserve_vad: bool = False):
         await self._set_state("INTERRUPTING")

@@ -17,7 +17,7 @@ from backend.sessions.session_manager import session_manager
 
 router = APIRouter()
 logger = logging.getLogger("uvicorn.error")
-rate_limiter = ConnectionRateLimiter(settings.WS_RATE_LIMIT_PER_MINUTE, settings.WS_MAX_CONNECTIONS_PER_USER)
+rate_limiter = ConnectionRateLimiter(settings.WS_RATE_LIMIT_PER_MINUTE, settings.WS_MAX_CONNECTIONS_PER_USER, settings.REDIS_URL)
 
 def _origin_allowed(websocket: WebSocket) -> bool:
     """Allow non-browser clients while enforcing configured browser origins."""
@@ -87,7 +87,7 @@ async def audio_websocket_endpoint(websocket: WebSocket):
         return
     user_id = str(claims.get("sub"))
     rate_limit_id = user_id if user_id != "anonymous" else f"anon_{session_id}"
-    if not rate_limiter.acquire(rate_limit_id):
+    if not await rate_limiter.acquire_async(rate_limit_id):
         await websocket.close(code=status.WS_1013_TRY_AGAIN_LATER)
         return
 
@@ -161,7 +161,7 @@ async def audio_websocket_endpoint(websocket: WebSocket):
             if message.get("type") == "websocket.disconnect":
                 break
 
-            if not rate_limiter.allow_message(rate_limit_id):
+            if not await rate_limiter.allow_message_async(rate_limit_id):
                 await _send_error(websocket, session_id, "RATE_LIMITED", "WebSocket message rate exceeded", retryable=True)
                 await websocket.close(code=status.WS_1013_TRY_AGAIN_LATER)
                 break
@@ -183,7 +183,7 @@ async def audio_websocket_endpoint(websocket: WebSocket):
                 try:
                     validate_audio_frame(audio_chunk, AudioFrameMetadata(
                         session_id=session_id,
-                        turn_id="gateway",
+                        turn_id=websocket.scope.get("voice_turn_id", "gateway"),
                         byte_length=len(audio_chunk),
                         frame_index=0,
                     ), server_audio_format)
@@ -229,6 +229,8 @@ async def audio_websocket_endpoint(websocket: WebSocket):
                             break
                     elif event.type == "audio_frame":
                         expected_audio_bytes = event.byte_length
+                        # Use the client's turn_id from the audio_frame metadata for validation
+                        websocket.scope["voice_turn_id"] = event.turn_id
                         if expected_audio_bytes > settings.WS_MAX_MESSAGE_BYTES:
                             await _send_error(websocket, session_id, "AUDIO_FRAME_TOO_LARGE", "Audio metadata exceeds the configured limit")
                             await websocket.close(code=status.WS_1009_MESSAGE_TOO_BIG)
@@ -242,12 +244,18 @@ async def audio_websocket_endpoint(websocket: WebSocket):
                             "reason": event.reason,
                         })
                     elif isinstance(event, ToolConfirmationResponseEvent):
-                        prior = getattr(orchestrator, "current_task", None)
-                        if prior and not prior.done():
-                            prior.cancel()
+                        # Tool confirmation handling should not cancel the main response generation task.
+                        # The orchestrator handles confirmation internally and manages its own tasks.
                         task = asyncio.create_task(orchestrator.handle_tool_confirmation(event.confirmation_id, event.approved))
-                        task.add_done_callback(lambda t: logger.error("Confirmation task failed: %s", t.exception()) if not t.cancelled() and t.exception() else None)
-                        orchestrator.current_task = task
+                        task.add_done_callback(
+                            lambda t: logger.error("Confirmation task failed: %s", t.exception()) 
+                            if not t.cancelled() and t.exception() else None
+                        )
+                        # Store confirmation task separately to avoid race with main response task
+                        if not hasattr(orchestrator, "_confirmation_tasks"):
+                            orchestrator._confirmation_tasks = set()
+                        orchestrator._confirmation_tasks.add(task)
+                        task.add_done_callback(orchestrator._confirmation_tasks.discard)
                     elif isinstance(event, UserTextEvent):
                         await orchestrator.handle_text_input(event.text)
                 except (ValueError, json.JSONDecodeError) as protocol_error:
@@ -260,6 +268,6 @@ async def audio_websocket_endpoint(websocket: WebSocket):
     except Exception as e:
         logger.error(f"WebSocket error with {client_ip}: {str(e)}")
     finally:
-        rate_limiter.release(rate_limit_id)
+        await rate_limiter.release_async(rate_limit_id)
         await orchestrator.close()
         session_manager.remove(session_id)

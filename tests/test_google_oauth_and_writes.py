@@ -72,3 +72,98 @@ def test_mime_message_uses_real_crlf_headers():
     decoded = base64.urlsafe_b64decode(padded.encode()).decode()
     assert "\r\nSubject: Hi\r\n" in decoded
     assert "\\r\\n" not in decoded
+
+
+def test_calendar_create_includes_google_meet_conference_data():
+    captured = {}
+
+    def handler(request):
+        captured["url"] = str(request.url)
+        captured["body"] = json.loads(request.content.decode())
+        return httpx.Response(200, json={"id": "evt-meet", "hangoutLink": "https://meet.google.com/abc-defg-hij"})
+
+    service = GoogleWorkspaceService(
+        httpx.Client(transport=httpx.MockTransport(handler)),
+        access_token="token",
+        granted_scopes={CALENDAR_EVENTS_SCOPE},
+    )
+    res = json.loads(
+        service.calendar_create(
+            summary="Team Sync",
+            start="2026-12-07T10:00:00Z",
+            end="2026-12-07T10:30:00Z",
+            add_google_meet=True,
+        )
+    )
+    assert "conferenceDataVersion=1" in captured["url"]
+    assert captured["body"]["conferenceData"]["createRequest"]["conferenceSolutionKey"]["type"] == "hangoutsMeet"
+    assert res["meet_link"] == "https://meet.google.com/abc-defg-hij"
+
+
+def test_contacts_search_finds_local_and_people_api_contacts(tmp_path, monkeypatch):
+    contacts_file = tmp_path / "contacts.json"
+    contacts_file.write_text(json.dumps([{"name": "Atharva Nagar", "email": "nagaratharva7@gmail.com", "phone": "+919999999999"}]))
+    monkeypatch.setattr(config.settings, "WORKSPACE_ROOTS", [str(tmp_path)])
+
+    service = GoogleWorkspaceService(access_token="", granted_scopes=frozenset())
+    res = json.loads(service.contacts_search(query="Atharva"))
+    assert len(res["contacts"]) == 1
+    assert res["contacts"][0]["email"] == "nagaratharva7@gmail.com"
+
+
+def test_contacts_search_fuzzy_matches_voice_typos(tmp_path, monkeypatch):
+    contacts_file = tmp_path / "contacts.json"
+    contacts_file.write_text(
+        json.dumps(
+            [
+                {"name": "Atharva Nagar", "alias": "Atharva", "email": "nagaratharva7@gmail.com", "phone": ""},
+                {"name": "Alabhya Nagar", "alias": "Alabhya", "email": "alabhya02@gmail.com", "phone": ""},
+            ]
+        )
+    )
+    monkeypatch.setattr(config.settings, "WORKSPACE_ROOTS", [str(tmp_path)])
+
+    service = GoogleWorkspaceService(access_token="", granted_scopes=frozenset())
+    for typo in ("Aadharva Nagar", "AdharvaNagar"):
+        res = json.loads(service.contacts_search(query=typo))
+        assert res["contacts"][0]["email"] == "nagaratharva7@gmail.com"
+    res_alabhya = json.loads(service.contacts_search(query="alebbe nagar"))
+    assert res_alabhya["contacts"][0]["email"] == "alabhya02@gmail.com"
+
+
+def test_contacts_search_lists_all_contacts_when_query_empty_or_wildcard(tmp_path, monkeypatch):
+    contacts_file = tmp_path / "contacts.json"
+    contacts_file.write_text(
+        json.dumps(
+            [
+                {"name": "Atharva Nagar", "email": "nagaratharva7@gmail.com", "phone": "+919106276663"},
+                {"name": "Alabhya Nagar", "email": "alabhya02@gmail.com", "phone": "+919054797563"},
+            ]
+        )
+    )
+    monkeypatch.setattr(config.settings, "WORKSPACE_ROOTS", [str(tmp_path)])
+
+    def handler(request):
+        assert "people/me/connections" in str(request.url)
+        return httpx.Response(
+            200,
+            json={
+                "connections": [
+                    {
+                        "names": [{"displayName": "Priya Shah"}],
+                        "emailAddresses": [{"value": "priya@example.com"}],
+                        "phoneNumbers": [{"value": "+919876543210"}],
+                    }
+                ]
+            },
+        )
+
+    service = GoogleWorkspaceService(
+        access_token="tok",
+        granted_scopes=frozenset({"https://www.googleapis.com/auth/contacts.readonly"}),
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    for q in ("", "*"):
+        res = json.loads(service.contacts_search(query=q))
+        assert res["total_count"] == 3
+        assert len(res["contacts"]) == 3

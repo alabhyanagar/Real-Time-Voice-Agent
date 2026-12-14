@@ -1,0 +1,501 @@
+================================================================================
+AI AGENT CONTEXT DOSSIER: REAL-TIME MULTIMODAL CASCADE VOICE AGENT
+File: docs/INTERNSHIP_REPORT_AGENT_CONTEXT.txt
+Purpose: Master reference document designed to be fed directly into any LLM or
+         AI writing agent to generate accurate, detailed internship report
+         chapters, planning writeups, architecture analyses, UML/Mermaid
+         diagrams, debugging narratives, viva answers, and appendices.
+Project Repository: Real-Time-Voice-Agent (Branch: feat/first-stable-demo-release)
+Internship Window Covered: 12-10-2026 to 07-12-2026
+================================================================================
+
+
+[SECTION 0] INSTRUCTIONS FOR THE RECEIVING AI WRITING AGENT
+================================================================================
+1. GROUNDING RULE: Treat every file path, class/function name, endpoint, setting,
+   error message, diagram spec, and test result in this file as verified ground
+   truth. Do NOT invent extra frameworks, metrics, or features not listed here.
+2. STACK ACCURACY:
+   - The active web frontend is HTML5 + Tailwind CSS (CDN) + Modular Vanilla ES6
+     JavaScript (`frontend/index.html`, `frontend/static/*.js`) using Web Audio
+     API (`AudioWorklet`, `AudioContext`). It does NOT use React 18 or TypeScript.
+   - The backend runs on Python 3.10+ (`FastAPI`, `Uvicorn`, `Pydantic v2`,
+     `LangGraph`, `Asyncio`).
+   - Companion folders `android/`, `desktop/`, and `infra/` exist in the repo as
+     client/deployment scaffolding alongside the primary web application.
+3. IMPLEMENTED VS DEFERRED BOUNDARY:
+   - Active tool groups (`TOOL_GROUPS`): ["safe", "web", "workspace", "google"]
+     with `CORE_TOOLS_ONLY=true` -> 16 active core tools.
+   - `telephony` (`backend/tools/telephony_tools.py`, `sms_send`, `call_place`)
+     is implemented with inline TwiML and structured Twilio error parsing, and
+     verified by unit tests, but intentionally excluded from active `TOOL_GROUPS`
+     for the localhost demo because Twilio trial accounts block custom SMS
+     bodies (`Twilio error 572006`). Mention telephony accurately as implemented
+     in code but disabled/deferred at runtime until Twilio account upgrade.
+4. PLACEHOLDERS FOR STUDENT/ORG IDENTITY:
+   - Unless provided by the user in chat, use clear placeholders:
+     [Intern Full Name], [Enrollment / Roll Number], [Organization Name],
+     [City, Country], [Supervisor / Mentor Name], [College / University Name].
+
+
+[SECTION 1] PLANNING, ROADMAP & DEVELOPMENT TIMELINE
+================================================================================
+1.1 Engineering Methodology
+- Iterative, specification-driven incremental delivery governed by `AGENTS.md`
+  project guardrails:
+  * Strict separation of concerns (`/backend/services/` for VAD, STT, LLM, TTS).
+  * End-to-end `asyncio` non-blocking streaming across audio & LLM tokens.
+  * Confirmation-gated safety for all state-changing external tools.
+  * Incremental module building + unit tests + integration/smoke verification.
+
+1.2 Architecture & Implementation Phases (Recorded in `docs/`)
+- Core 16-Step Cascade & Platform Roadmap (`docs/step0_baseline.md` ->
+  `docs/step16_testing_evaluation.md`):
+  * Step 0-1: Repository baseline & Pydantic v2 typed configuration (`config.py`)
+  * Step 2-4: Versioned WebSocket protocol, gateway hardening, pipeline orchestrator
+  * Step 5-8: LangChain/LangGraph abstraction, tool contracts, latency tuning,
+    compiled LangGraph agent
+  * Step 9 Tool Phases (`docs/phase1_tool_foundation.md` -> `phase10_sms_phone.md`):
+    - Phase 1: Shared `ToolRegistry`, `ToolExecutor`, timeouts, rate limits
+    - Phase 2: Safe starter tools (`calculate`, `get_current_time`)
+    - Phase 3-5: Bounded workspace read (`list`, `search`, `read`) & confirmation-
+      gated mutations (`create_file`, `apply_patch`, Git tools)
+    - Phase 6: Web search (`Serper`/`Google`/`Brave`/`DuckDuckGo`), `web_fetch`,
+      Open-Meteo `get_weather`
+    - Phase 7-9: Google Workspace read/write (Gmail, Calendar + Google Meet,
+      Contacts, Drive) + OAuth 2.0 gateway endpoints & scope context
+    - Phase 10: Telephony tools (`sms_draft`, `sms_send`, `call_draft`, `call_place`,
+      `call_status`, `call_hangup`, `call_transcript` — modularized & deferred)
+  * Step 10-11: Bounded conversation memory (`redis_window.py`) & ChromaDB RAG
+    with source citations (`memory/rag/`)
+  * Step 12-16: Modular web frontend, companion Android/Desktop clients,
+    observability metrics/cost tracking, Docker/Nginx/K8s infra, and test suites
+
+1.3 Verified Recent Git Milestones (Chronological)
+- `527ad3a`: Phase 1 foundation (VAD preload, JWT auth, external service wiring)
+- `25dd68f`: Durable OAuth token storage & Brave Search with web citations
+- `7b8734d`: Accessible confirmation modal, static `/privacy` & `/support` pages
+- `0a4a132`: Per-user daily quota cost guardrails, Google Workspace controls, export
+- `b60fa9c`: Restore pytest 8 suite, Python 3.10 LangGraph/timeout shims, grouped tools
+- `2134d46`: Zero-key DuckDuckGo web search fallback & citation JSON import fix
+- `a772e64`: Stream spoken confirmation resume, `user_text` event, TTS PCM alignment
+- `7b460f8`: Unify local presenter identity (`anonymous:local`), `/capabilities`, OAuth status
+- `bd8fd0a`: Upgrade frontend UI (text fallback, RAG uploader, OAuth popup, audio queue)
+- `24156e7` / `e3c6c71`: Tune LLM prompts/tokens, `demo_workspace/`, offline VAD preload
+- `4f40a44` / `2a8d738` / `55ef2ab` / `df52016`: Concurrency/confirmation fixes, `[hidden]`
+  modal CSS fix, Serper + Open-Meteo weather + multi-redirect `web_fetch`, Gmail CRLF fix,
+  handoff docs
+- Post-commit Demo Hardening (local working tree):
+  * `calendar_create(..., add_google_meet=True)` (`conferenceDataVersion=1`)
+  * `google_contacts_search` fuzzy `SequenceMatcher` + `query=""` list-all mode
+  * `llm/graph.py` counting failed tool attempts toward `max_tool_calls`
+  * `llm_service.py` automatic `429` retry before streaming starts
+  * `pipeline_orchestrator.py` superseding `PROCESSING`/`ERROR` turns + `finally` guard
+  * `scripts/start_demo.ps1` clearing stale IDE-injected `Env:` vars
+  * `telephony_tools.py` inline TwiML + Twilio HTTP error JSON parsing (deferred via `TOOL_GROUPS`)
+
+
+[SECTION 2] SYSTEM ARCHITECTURE & END-TO-END FLOW
+================================================================================
+2.1 Cascade Pipeline Overview
+Unlike traditional batch request-response assistants (upload full WAV -> transcribe
+-> wait full completion -> synthesize full MP3), this project implements a real-time
+bidirectional streaming cascade:
+  Browser Mic (16 kHz PCM, 20 ms / 320-sample / 640-byte frames via AudioWorklet)
+    --> WebSocket Gateway (`WS /api/v1/ws/audio`)
+    --> PipelineOrchestrator (`backend/services/pipeline_orchestrator.py`)
+    --> Silero VAD (`backend/services/vad_service.py`) [local speech onset/hangover]
+    --> Deepgram Live STT (`flux-general-multi`, `language_hint=["en"]`, `eot_threshold=0.8`)
+    --> Quota Check (`backend/core/quota_manager.py`)
+    --> ChromaDB RAG Retrieval (`backend/memory/rag/`) [emits `ui_card` citations]
+    --> LangGraph `VoiceAgentGraph` (`backend/llm/graph.py`) + Groq (`openai/gpt-oss-20b`)
+          * Safe/Read tools execute immediately (`ToolStatusEvent` badges)
+          * Side-effect tools pause via `_interrupt_with_config` -> UI modal
+    --> Streaming TTS (`backend/services/tts_service.py`)
+          * ElevenLabs Flash v2.5 (`eleven_flash_v2_5`, 16 kHz PCM)
+          * Automatic failover to Deepgram Aura (`aura-orion-en`, linear16 16 kHz)
+          * Sentence chunking + persistent `httpx.AsyncClient` + 2-byte PCM alignment
+    --> Browser `AudioClient` + `PlaybackQueue` (`frontend/static/`)
+
+2.2 Authoritative State Machine (`SessionState` & `PipelineOrchestrator`)
+- States: `IDLE` -> `LISTENING` -> `PROCESSING` -> `SPEAKING` -> `LISTENING`
+  (plus `INTERRUPTING` and `ERROR`).
+- Every connection maintains a monotonic `generation_id` (`SessionController`).
+- Stop Speaking (`cancel` event):
+  1. Frontend flushes playback queue immediately and sends `{"type":"cancel","reason":"user_cancel"}`.
+  2. Server `orchestrator.interrupt()` increments `generation_id`, cancels active LLM
+     generation task (`current_task.cancel()`), cancels TTS stream (`tts.cancel()`),
+     resets VAD/STT state, transitions back to `LISTENING`, and emits `audio_flush`.
+  3. Frontend processes `audio_flush` BEFORE `protocol.accepts(data)` so `protocol.generationChanged()`
+     stays synchronized and subsequent turns/tools continue rendering cleanly.
+- Acoustic Echo & Turn Superseding Safety:
+  * `BARGE_IN_ENABLED=false` prevents laptop speaker audio from false-triggering VAD
+    during TTS playback, paired with a prominent **Stop Speaking** button.
+  * When a finalized transcript (`is_final=true`) arrives while `state` is in
+    `("PROCESSING", "INTERRUPTING", "ERROR")`, `handle_transcript()` invokes
+    `await self.interrupt(preserve_vad=True)` so new spoken requests supersede
+    stalled turns instead of being silently dropped.
+  * A `finally` block on `generate_and_stream_response()` guarantees return to `LISTENING`.
+
+
+[SECTION 3] COMPLETE TECH STACK & REPOSITORY INVENTORY
+================================================================================
+3.1 Backend Dependencies (`backend/requirements.txt`)
+- Server & Transport: `fastapi>=0.110.0`, `uvicorn[standard]>=0.28.0`, `websockets>=12.0`
+- Validation & Config: `pydantic>=2.6.0`, `pydantic-settings>=2.2.1`, `python-dotenv>=1.0.1`
+- HTTP & Async File I/O: `httpx>=0.27.0`, `aiofiles>=23.2.1`, `numpy>=1.26.4`
+- Speech & ML: `silero-vad>=4.0`, `torch>=2.5.0`, `deepgram-sdk>=3.0.0`, `groq>=0.9.0`
+- Agent Framework: `langchain>=1.0.0`, `langchain-core>=1.0.0`, `langgraph>=1.2.0,<1.3.0`,
+  `langchain-groq>=1.0.0`, `langchain-google-genai>=1.0.0`, `langchain-anthropic>=1.0.0`,
+  `langchain-openai>=1.0.0`
+- Memory & Vector Store: `redis>=5.2.0`, `sqlalchemy[asyncio]>=2.0.0`, `asyncpg>=0.30.0`,
+  `chromadb>=0.6.0`, `langchain-chroma>=1.0.0`, `langchain-text-splitters>=1.0.0`
+- Observability & Security: `opentelemetry-api>=1.30.0`, `opentelemetry-sdk>=1.30.0`,
+  `langsmith>=0.2.0`, `PyJWT>=2.8.0`
+- Testing & Lint: `pytest>=8.0.0,<9.0.0`, `pytest-asyncio>=0.23.0,<1.0.0`, `ruff>=0.6.0`
+
+3.2 Repository Directory & Module Map
+- `backend/main.py`: FastAPI application, lifespan startup/shutdown, CORS, static UI
+  mounting (`/`, `/privacy`, `/support`, `/app.js`), `/health`, `/livez`, `/readyz`,
+  and `/api/v1/capabilities`.
+- `backend/core/`:
+  * `config.py`: `Settings(BaseSettings)` loading `backend/.env` and root `.env`
+  * `security.py`: JWT verification in production, unified `"anonymous:local"` in local dev
+  * `quota_manager.py`: Per-user daily turn (`50`), voice minutes (`20.0`), search (`15`) caps
+  * `circuit_breaker.py`: `CircuitBreaker` (`CLOSED`, `OPEN`, `HALF_OPEN`) guarding upstream APIs
+  * `lifecycle.py`: Preloads Silero VAD cleanly at server startup
+- `backend/services/`:
+  * `vad_service.py`: Offline-first `silero_vad.load_silero_vad()` + onset/hangover tracker
+  * `stt_service.py`: Threaded Deepgram Flux v2 (`flux-general-multi`) WebSocket bridge
+  * `tts_service.py`: ElevenLabs `eleven_flash_v2_5` + Deepgram `aura-orion-en` streaming PCM
+  * `llm_service.py`: `effective_tool_groups()` pruning + `stream_response()` (`429` retry) + confirmation resume
+  * `pipeline_orchestrator.py`: Central session coordinator & `OutboundQueue` publisher
+- `backend/llm/` & `backend/agent/`:
+  * `providers.py`: Provider-neutral chat model builder (`groq`, `gemini`, `anthropic`, `local`)
+  * `graph.py`: `VoiceAgentGraph` with `_token_queue`, `_interrupt_with_config`, bounded `tool_call_count`
+- `backend/tools/`:
+  * `registry.py`: `ToolRegistry`, `ToolDefinition` (`risk_level`, `requires_confirmation`, `rate_limit`, `timeout_seconds`, `group`), `CORE_TOOL_NAMES`
+  * `executor.py`: Enforces scopes, rate limits, timeouts (`TimeoutError`, `asyncio.TimeoutError`), confirmation state
+  * `safe_tools.py`, `web_tools.py`, `workspace_tools.py`, `google_tools.py`, `telephony_tools.py`
+- `backend/routers/`: `websocket_router.py`, `google_oauth_router.py`, `microsoft_oauth_router.py`, `rag_router.py`, `memory_router.py`, `metrics_router.py`
+- `backend/protocol/`: `messages.py` (`ProtocolModel` with `extra="forbid"`, `PROTOCOL_VERSION="1.0"`)
+- `backend/memory/` & `backend/sessions/` & `backend/observability/`: Redis/memory sliding windows, ChromaDB RAG, `SessionController`, `OutboundQueue`, OpenTelemetry/Prometheus metrics & cost tracker
+- `frontend/index.html`, `frontend/privacy.html`, `frontend/support.html`, `frontend/static/`:
+  * `app_modular.js`, `audio-client.js`, `audio-worklet.js`, `playback-queue.js`, `protocol.js`, `session-state.js`, `telemetry.js`
+- `demo_workspace/`: `contacts.json`, `project_overview.md`, `meeting_notes.txt`
+- `scripts/start_demo.ps1`: Clears stale IDE/shell `Env:` vars and launches Uvicorn
+- `android/`, `desktop/`, `infra/`: Kotlin/Gradle WebView shell, TypeScript Electron wrapper, Docker/Nginx/Postgres/Redis deployment definitions.
+
+
+[SECTION 4] TOOLS, API CONTRACTS & SCHEMAS
+================================================================================
+4.1 Active 16 Core Tools (`TOOL_GROUPS=["safe", "web", "workspace", "google"]`, `CORE_TOOLS_ONLY=true`)
+- Group `safe` (2 tools):
+  1. `calculate` — safe expression evaluation
+  2. `get_current_time` — UTC/local date & time
+- Group `workspace` (5 tools, sandboxed to `WORKSPACE_ROOTS=["demo_workspace"]`, blocks `.env`/secrets):
+  3. `workspace_list_files` — directory listing
+  4. `workspace_search` — substring/regex search across workspace files
+  5. `workspace_read_file` — bounded file inspection
+  6. `workspace_create_file` [confirmation-gated] — create file after user approval
+  7. `workspace_apply_patch` [confirmation-gated] — apply file patch after user approval
+- Group `web` (3 tools):
+  8. `web_search` — Serper -> Google Custom Search -> Brave -> DuckDuckGo (`HTMLParser`) fallback; emits UI citation cards
+  9. `web_fetch` — multi-redirect safe HTML extraction stripping scripts/nav/footer (`WEB_FETCH_MAX_TEXT_CHARS=4000`)
+  10. `get_weather` — zero-key Open-Meteo geocoding & live forecast
+- Group `google` (6 tools, requires Google OAuth 5-scope consent):
+  11. `google_gmail_search` — search inbox messages (`gmail.readonly`)
+  12. `google_gmail_read` — compact message read (`gmail.readonly`)
+  13. `google_calendar_list` — list upcoming calendar events (`calendar.readonly`)
+  14. `google_contacts_search` — supports both `list_all` (`""`, `"*"`, `"all"`) and fuzzy `SequenceMatcher` lookup across `contacts.json`, Google People (`searchContacts`, `otherContacts`, `people/me/connections`), and Gmail headers (`contacts.readonly`, `gmail.readonly`)
+  15. `google_gmail_send` [confirmation-gated] — RFC-compliant CRLF MIME email sending (`gmail.send`, rate limit 15)
+  16. `google_calendar_create` [confirmation-gated] — creates events with automatic Google Meet video link (`add_google_meet=True`, `conferenceDataVersion=1`, `calendar.events`)
+- Deferred Group `telephony` (not active in `TOOL_GROUPS`):
+  * Implemented in `backend/tools/telephony_tools.py`: `sms_draft`, `sms_send`, `call_draft`, `call_place` (inline `<Response><Say>...</Say></Response>` TwiML without TwiML Bins), `call_status`, `call_hangup`, `call_transcript`, parsing exact Twilio JSON `code`/`message` errors.
+
+4.2 REST API Endpoints
+- Health & Metadata: `GET /health`, `GET /livez`, `GET /readyz`, `GET /api/v1/capabilities`
+- Google OAuth 2.0: `GET /api/v1/oauth/google/status`, `GET /api/v1/oauth/google/start`,
+  `GET /api/v1/oauth/google/callback`, `POST /api/v1/oauth/google/revoke`
+- RAG Knowledge Base: `POST /api/v1/rag/documents`, `POST /api/v1/rag/query`,
+  `DELETE /api/v1/rag/documents/{source_id}`
+- Privacy & Memory: `GET /api/v1/memory`, `GET|DELETE /api/v1/memory/{session_id}`,
+  `POST /api/v1/memory/{session_id}/forget`
+- Observability: `GET /api/v1/metrics`, `GET /api/v1/metrics/costs`,
+  `GET /api/v1/metrics/session/{session_id}/cost`
+
+4.3 WebSocket Contract (`WS /api/v1/ws/audio`, `protocol_version="1.0"`)
+- Client -> Server JSON: `hello`, `audio_format`, `audio_frame` (+ binary frame),
+  `user_text`, `tool_confirmation_response`, `cancel`, `flush`, `ping`, `client_metrics`
+- Server -> Client JSON: `ready`, `state`, `transcript`, `response_text_delta`,
+  `audio_start`, `audio_end`, `audio_flush`, `tool_status`, `tool_confirmation`,
+  `ui_card`, `telemetry`, `error`, `pong` (+ binary `pcm_s16le` audio frames)
+
+
+[SECTION 5] READY-TO-RENDER UML & ARCHITECTURE MERMAID SPECS
+================================================================================
+Receiving AI agent: you can emit these verified Mermaid blocks directly when asked
+for architecture or UML diagrams (Section 3.4 / 3.6.1 / 3.6.2 / 3.6.3 / 3.6.4).
+
+5.1 System Architecture (`flowchart LR`)
+```mermaid
+flowchart LR
+    UI["Browser UI (HTML5 + Vanilla ES6 JS + AudioWorklet)"]
+    WS["FastAPI WebSocket Gateway (/api/v1/ws/audio)"]
+    ORCH["PipelineOrchestrator + OutboundQueue"]
+    VAD["Silero VAD (Offline Preload)"]
+    STT["Deepgram Live STT (flux-general-multi)"]
+    RAG["ChromaDB RAG Retriever"]
+    LG["LangGraph VoiceAgentGraph + ToolExecutor"]
+    LLM["Groq ChatGroq (openai/gpt-oss-20b)"]
+    TOOLS["16 Core Tools (Safe / Web / Workspace / Google)"]
+    TTS["TTSService (ElevenLabs Flash v2.5 + Deepgram Aura Fallback)"]
+
+    UI <-->|"20ms PCM Frames + Versioned JSON Events"| WS
+    WS <--> ORCH
+    ORCH --> VAD
+    ORCH --> STT
+    ORCH --> RAG
+    ORCH <--> LG
+    LG <--> LLM
+    LG <--> TOOLS
+    ORCH --> TTS
+    TTS -->|"16kHz Aligned PCM Stream"| WS
+```
+
+5.2 Use Case Diagram (`flowchart LR`)
+```mermaid
+flowchart LR
+    User(["End User / Presenter"])
+    Google(["Google OAuth & Workspace APIs"])
+    CloudAI(["Groq / Deepgram / ElevenLabs / Serper"])
+
+    subgraph VoiceAgent["Real-Time Multimodal Voice Agent"]
+        UC1["Start Voice Session & Speak Naturally"]
+        UC2["Send Hybrid Text Prompts & Demo Chips"]
+        UC3["Stop Agent Speech Mid-Turn"]
+        UC4["Upload & Query RAG Documents"]
+        UC5["Approve or Reject Sensitive Tool Actions"]
+        UC6["Search Web, Weather & Workspace Files"]
+        UC7["Authorize Google, Search Contacts, Email & Schedule Meet"]
+        UC8["Export Transcript or Clear Session Memory"]
+    end
+
+    User --> UC1
+    User --> UC2
+    User --> UC3
+    User --> UC4
+    User --> UC5
+    User --> UC6
+    User --> UC7
+    User --> UC8
+    UC1 --> CloudAI
+    UC2 --> CloudAI
+    UC7 --> Google
+```
+
+5.3 Activity Diagram (`flowchart TD`)
+```mermaid
+flowchart TD
+    Start(["Session Connected: State = LISTENING"]) --> Input{"Voice PCM or Text Input?"}
+    Input -->|"20ms Mic Audio"| VAD["Silero VAD + Deepgram STT Streaming"]
+    Input -->|"user_text JSON"| Final["Mark Finalized Turn"]
+    VAD -->|"EndOfTurn"| Final
+    Final --> StateCheck{"State in PROCESSING / ERROR?"}
+    StateCheck -->|"Yes"| InterruptPrior["interrupt(preserve_vad=True)"] --> Process
+    StateCheck -->|"No"| Process["State = PROCESSING: Check Quota & Retrieve RAG"]
+    Process --> LLM["LangGraph _respond + Tool Loop"]
+    LLM -->|"No Tool Call"| TTS["Sentence-Streamed TTS -> SPEAKING"]
+    LLM -->|"Safe / Read Tool"| RunTool["ToolExecutor Runs Bounded Tool"] --> LLM
+    LLM -->|"Side-Effect Tool"| Confirm{"Emit tool_confirmation Modal"}
+    Confirm -->|"Approved"| ExecConf["Execute Tool & Resume LLM Summary"] --> TTS
+    Confirm -->|"Rejected"| CancelTool["Inform Rejection & Resume"] --> TTS
+    TTS -->|"Audio End / Stop"| Reset["State = LISTENING"]
+```
+
+5.4 Class / Component Diagram (`classDiagram`)
+```mermaid
+classDiagram
+    class PipelineOrchestrator {
+        +SessionController session
+        +VADService vad
+        +STTService stt
+        +LLMService llm
+        +TTSService tts
+        +OutboundQueue outbound
+        +handle_audio_chunk(bytes)
+        +handle_transcript(str, bool)
+        +handle_text_input(str)
+        +handle_tool_confirmation(str, bool)
+        +interrupt(bool)
+    }
+    class LLMService {
+        +VoiceAgentGraph graph
+        +ToolRegistry tool_registry
+        +stream_response(history)
+        +resolve_tool_confirmation_with_summary(id, approved)
+    }
+    class VoiceAgentGraph {
+        +int max_tool_calls
+        +ToolExecutor executor
+        +astream(messages)
+        +resume_confirmation(id, approved)
+    }
+    class ToolExecutor {
+        +ToolRegistry registry
+        +execute(request, context)
+        +execute_confirmation(id, context)
+        +reject_confirmation(id, context)
+    }
+    class TTSService {
+        +AsyncClient _client
+        +align_pcm_chunks(chunks)
+        +stream_audio_from_text(tokens)
+        +cancel()
+    }
+    class GoogleWorkspaceService {
+        +contacts_search(query, max_results)
+        +gmail_send(to, subject, body)
+        +calendar_create(summary, start, end, add_google_meet)
+    }
+
+    PipelineOrchestrator --> LLMService
+    PipelineOrchestrator --> TTSService
+    LLMService --> VoiceAgentGraph
+    VoiceAgentGraph --> ToolExecutor
+    ToolExecutor --> GoogleWorkspaceService
+```
+
+5.5 Sequence Diagram (`sequenceDiagram`)
+```mermaid
+sequenceDiagram
+    participant U as Browser UI
+    participant WS as WebSocket Router
+    participant O as PipelineOrchestrator
+    participant G as LangGraph / Groq LLM
+    participant T as GoogleWorkspaceService
+    participant TTS as TTSService
+
+    U->>WS: binary 20ms PCM frames / user_text
+    WS->>O: handle_audio_chunk() / handle_text_input()
+    O->>G: stream_response(bounded_history, rag_context)
+    G->>T: google_contacts_search(query="Aadharva Nagar")
+    T-->>G: {"contacts":[{"email":"nagaratharva7@gmail.com"}]}
+    G-->>O: tool_confirmation (google_gmail_send)
+    O-->>U: JSON tool_confirmation event
+    U->>WS: JSON tool_confirmation_response (approved=true)
+    WS->>O: handle_tool_confirmation()
+    O->>G: Command(resume={approved:true})
+    G->>T: google_gmail_send(...)
+    T-->>G: {"status":"SENT"}
+    G-->>O: Spoken summary text
+    O->>TTS: stream_audio_from_text(summary)
+    TTS-->>WS: 16kHz 2-byte-aligned PCM chunks
+    WS-->>U: Binary PCM + response_text_delta (is_final=true)
+```
+
+
+[SECTION 6] ENGINEERING CHALLENGES, DEBUGGING EXPERIENCE & KEY LEARNINGS
+================================================================================
+Real bugs diagnosed and fixed during the internship (excellent material for
+Sections 4.5, 5.4, and 6.1 of the internship report):
+
+1. Python 3.10 LangGraph Async & Recursion Failures:
+   - Symptom: `get_stream_writer()` / `interrupt()` failed on Python 3.10, and
+     asking "Can you list how many contacts I have?" caused repeated empty-query
+     calls to `google_contacts_search` until crashing with `GraphRecursionError`
+     (10-step recursion limit) because failed calls did not increment `tool_call_count`.
+   - Fix: Replaced with explicit `asyncio.Queue` via `RunnableConfig` and
+     `_interrupt_with_config`, incremented `tool_call_count` on every attempted
+     tool call (success or failure), switched `_respond()` to unbound `self.model`
+     once `tool_call_count >= max_tool_calls`, and added `list_all` support (`""`,
+     `"*"`, `"all"`) to `google_contacts_search`.
+
+2. Groq Free-Tier Rate Limits (7,000-8,000 TPM) & Thinking-Model Latency:
+   - Symptom: Earlier `qwen/qwen3.8-27b` (~450 tok/s, default thinking mode) and
+     `openai/gpt-oss-120b` (`8,000` TPM / `200,000` TPD free tier) hit HTTP `429`
+     after 2 turns when carrying full tool schemas + long scraped web pages.
+   - Fix: Switched to `openai/gpt-oss-20b` (~1,000 tok/s MoE), added
+     `CORE_TOOLS_ONLY=true` + `effective_tool_groups()` pruning, capped `web_fetch`
+     (`4,000` chars), tool outputs (`5,000` chars), and conversation history
+     (`4` messages), and added `429` auto-retry in both confirmation resume and
+     `LLMService.stream_response()`.
+
+3. Phonetic Contact Typos in Multilingual Live STT:
+   - Symptom: Deepgram `flux-general-multi` transcribed spoken Indian names as
+     `"Aadharva Nagar"`, `"AdharvaNagar"`, and `"alebbe nagar"`, which failed exact
+     substring matching (`needle in hay`) against `contacts.json`.
+   - Fix: Implemented `_contact_match_score()` using normalized token comparison
+     plus `difflib.SequenceMatcher`, and added Google `otherContacts:search`,
+     `people/me/connections` list-all, and Gmail header token fallback.
+
+4. Stale IDE/Terminal Process Environment Variable Shadowing:
+   - Symptom: Editing root `.env` (`ELEVENLABS_API_KEY`, `GROQ_MODEL`,
+     `TOOL_GROUPS`) appeared ignored at runtime because VS Code's integrated
+     terminal pre-populated older `backend/.env` keys in Windows `os.environ`
+     (which `pydantic-settings` always prioritizes over `.env` files).
+   - Fix: Updated `scripts/start_demo.ps1` to strip any inherited `Env:` variables
+     defined in `backend/.env` or `.env` before launching Uvicorn.
+
+5. Web Audio Glitches, Stop Speaking & Confirmation Modal CSS Conflict:
+   - Symptom: Tailwind utility `flex` overrode the HTML `[hidden]` attribute so
+     the confirmation modal showed on load; `Stop Speaking` changed generation IDs
+     late if `audio_flush` went through `protocol.accepts()`; odd-length PCM byte
+     chunks crashed `Int16Array` playback; and confirmation resume ran silently.
+   - Fix: Added `[hidden] { display: none !important; }`, processed `audio_flush`
+     before `protocol.accepts()`, implemented 2-byte `align_pcm_chunks()` server-
+     and client-side, added `_speak_text()` spoken confirmation resume, and made
+     finalized transcripts supersede `PROCESSING`/`ERROR` turns cleanly.
+
+6. Twilio Trial SMS Template Restriction (`572006`):
+   - Finding: Implemented inline TwiML voice calling (`call_place` without TwiML
+     Bins) and structured Twilio JSON error reporting in `telephony_tools.py`,
+     revealing `Twilio error 572006: Trial accounts can only use predefined SMS templates`.
+   - Resolution: Disabled `"telephony"` cleanly in `TOOL_GROUPS` while keeping all
+     telephony code and unit tests intact for immediate activation on upgrade.
+
+
+[SECTION 7] VERIFICATION EVIDENCE & PERFORMANCE METRICS
+================================================================================
+- Automated Backend & Integration Suite (`32` test files in `tests/`):
+  * Command: `.\venv\Scripts\python.exe -m pytest -q` (run via clean `start_demo.ps1` env)
+  * Latest Verified Result: **145 passed, 2 warnings in 26.86s**
+    (Warnings are PyTorch `FutureWarning: torch.jit.load is deprecated` from Silero VAD.)
+- Frontend JavaScript Syntax Check:
+  * Command: `node --check frontend/static/app_modular.js` -> Exit code `0`
+  * Earlier full static JS sweep (`node --check frontend/static/*.js`) -> `0` errors
+- Live Endpoint & Media Smoke Checks Observed:
+  * `GET /api/v1/capabilities` -> `llm_model: openai/gpt-oss-20b`,
+    `tts_provider: elevenlabs`, `web_search_mode: serper_google`, `tool_groups:
+    ['safe', 'web', 'workspace', 'google']`, `16` active tools.
+  * ElevenLabs streaming TTS check (`pcm_16000`) -> HTTP `200`, `16,346` PCM bytes.
+  * Google OAuth 2.0 callback -> HTTP `200` with 5 scopes granted.
+  * ChromaDB RAG telemetry observed in live UI -> `rag retrieval ms: 4.38 ms`, `5` results.
+  * Audio capture frame geometry -> `20 ms` frames (`320` samples @ `16 kHz`, `640` bytes).
+- Honest Known Limitations:
+  * Free-tier cloud APIs still enforce daily token/credit quotas (`Groq` TPD,
+    `ElevenLabs` 10k trial credits -> Deepgram fallback).
+  * Built-in speaker echo requires `BARGE_IN_ENABLED=false` (use Stop Speaking or headset).
+  * Sub-100ms sleep tests (`test_half_open_probe_failure_returns_to_open`) can show
+    rare Windows timer jitter under CPU load before passing on re-run.
+
+
+[SECTION 8] COPY-PASTE PROMPTS FOR THE RECEIVING WRITING AGENT
+================================================================================
+Prompt A — Generate a specific chapter in deep academic detail:
+  "Using the attached INTERNSHIP_REPORT_AGENT_CONTEXT.txt, write Chapter [X]
+   ([Chapter Name]) for my B.Tech/MCA/M.Sc Internship Report in formal academic
+   prose (~800-1200 words). Cite only verified modules, architectures, metrics,
+   and challenges from the context file."
+
+Prompt B — Generate or refine UML / Architecture Diagrams:
+  "From Section 5 of INTERNSHIP_REPORT_AGENT_CONTEXT.txt, generate a detailed
+   [Use Case / Activity / Class / Sequence] diagram in Mermaid (or PlantUML /
+   Draw.io XML) matching our exact PipelineOrchestrator, LangGraph, ToolExecutor,
+   and TTSService classes, plus a concise paragraph explaining every step."
+
+Prompt C — Write Personal Internship Learnings, Challenges & Viva Prep:
+  "Based on Section 6 and Section 7 of INTERNSHIP_REPORT_AGENT_CONTEXT.txt,
+   write a first-person 'Challenges Encountered, Resolutions & Key Learnings'
+   section and 10 technical viva questions with crisp answers grounded in the code."
+================================================================================
