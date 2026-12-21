@@ -35,6 +35,12 @@ class Settings(BaseSettings):
     LLM_MODEL: Optional[str] = None
     LLM_BASE_URL: Optional[str] = None
     STT_PROVIDER: Literal["deepgram"] = "deepgram"
+    # Deepgram Flux keyterm prompting: comma-separated names/places/terms
+    # to bias recognition (e.g. "YourName,YourCity"). Plain terms only.
+    STT_KEYTERMS: str = ""
+    # Flux multilingual language hints (comma-separated). en+hi preserves
+    # Hindi code-switching while biasing Indian-English names/places.
+    STT_LANGUAGE_HINTS: str = "en,hi"
     TTS_PROVIDER: Literal["elevenlabs", "deepgram"] = "elevenlabs"
 
     # Existing Groq configuration retained for backwards compatibility.
@@ -58,7 +64,11 @@ class Settings(BaseSettings):
     PROVIDER_MAX_RETRIES: int = 1
     # Hard ceiling for one provider-backed turn stage (LLM stream idle gap,
     # one TTS sentence). A turn must fail visibly instead of hanging.
-    PROVIDER_TURN_TIMEOUT_SECONDS: float = 30.0
+    # Idle gap allowed between LLM stream chunks. Tool execution and
+    # reasoning models can legitimately produce nothing for >30s.
+    PROVIDER_TURN_TIMEOUT_SECONDS: float = 60.0
+    # Absolute ceiling for one LLM turn regardless of chunk activity.
+    PROVIDER_TURN_TOTAL_TIMEOUT_SECONDS: float = 180.0
 
     # WebSocket and audio limits. Enforcement will be added in later steps.
     ALLOWED_ORIGINS: List[str] = Field(

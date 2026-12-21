@@ -110,14 +110,21 @@ class STTService:
     def _run_listener(self):
         """Worker thread running Deepgram live WebSocket listener."""
         try:
-            with self.client.listen.v2.connect(
+            keyterms = [t.strip() for t in str(getattr(settings, "STT_KEYTERMS", "") or "").split(",") if t.strip()]
+            hints = [h.strip() for h in str(getattr(settings, "STT_LANGUAGE_HINTS", "en,hi") or "").split(",") if h.strip()] or ["en"]
+            connect_kwargs = dict(
                 model="flux-general-multi",
-                language_hint=["en"],
+                language_hint=hints,
                 eot_threshold=0.8,
                 eot_timeout_ms=5000,
                 encoding="linear16",
                 sample_rate=16000,
-            ) as connection:
+            )
+            if keyterms:
+                # Repeated keyterm params; plain terms, no weights.
+                connect_kwargs["keyterm"] = keyterms
+                logger.info("Deepgram keyterm prompting enabled for %d term(s).", len(keyterms))
+            with self.client.listen.v2.connect(**connect_kwargs) as connection:
                 self._set_connection(connection)
 
                 def on_open(_):

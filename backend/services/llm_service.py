@@ -136,7 +136,10 @@ class LLMService:
         pipeline can show the user an error and end the turn.
         """
         yielded_any = False
-        idle_timeout = float(getattr(settings, "PROVIDER_TURN_TIMEOUT_SECONDS", 30.0))
+        idle_timeout = float(getattr(settings, "PROVIDER_TURN_TIMEOUT_SECONDS", 60.0))
+        total_timeout = float(getattr(settings, "PROVIDER_TURN_TOTAL_TIMEOUT_SECONDS", 180.0))
+        import time as _time
+        deadline = _time.monotonic() + total_timeout
         for attempt in range(2):
             stream = self._raw_stream(
                 conversation_history,
@@ -150,8 +153,11 @@ class LLMService:
             iterator = stream.__aiter__()
             try:
                 while True:
+                    remaining = deadline - _time.monotonic()
+                    if remaining <= 0:
+                        raise asyncio.TimeoutError()
                     try:
-                        text = await asyncio.wait_for(iterator.__anext__(), timeout=idle_timeout)
+                        text = await asyncio.wait_for(iterator.__anext__(), timeout=min(idle_timeout, remaining))
                     except StopAsyncIteration:
                         break
                     yielded_any = True

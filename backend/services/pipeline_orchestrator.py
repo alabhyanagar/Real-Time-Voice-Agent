@@ -266,6 +266,13 @@ class PipelineOrchestrator:
 
     async def handle_tool_confirmation(self, confirmation_id: str, approved: bool):
         """Execute or reject a user-bound pending tool confirmation and speak the result."""
+        self._confirmation_in_progress = getattr(self, "_confirmation_in_progress", 0) + 1
+        try:
+            await self._handle_tool_confirmation_inner(confirmation_id, approved)
+        finally:
+            self._confirmation_in_progress = max(0, getattr(self, "_confirmation_in_progress", 1) - 1)
+
+    async def _handle_tool_confirmation_inner(self, confirmation_id: str, approved: bool):
         pending_map = getattr(self, "_pending_confirmations", None)
         if isinstance(pending_map, dict):
             turn_id, generation_id = pending_map.pop(confirmation_id, (self.turn_id, self.session.generation_id))
@@ -538,7 +545,11 @@ class PipelineOrchestrator:
         # assistant would silently ignore the user forever.
         if self.state in ("PROCESSING", "SPEAKING", "INTERRUPTING", "ERROR"):
             task = getattr(self, "current_task", None)
-            if task is None or task.done():
+            # Confirmation resolution runs outside current_task; recovering
+            # state mid-confirmation caused LISTENING->SPEAKING failures.
+            if getattr(self, "_confirmation_in_progress", 0):
+                pass
+            elif task is None or task.done():
                 logger.warning("Recovering stuck state %s to LISTENING", self.state)
                 try:
                     await self._set_state("LISTENING")
@@ -646,10 +657,24 @@ class PipelineOrchestrator:
                     logger.warning("User turn could not be persisted to conversation memory: %s", exc)
                 self.current_task = asyncio.create_task(self.generate_and_stream_response())
 
+    async def _progress_updates(self, turn_id: str):
+        """Tell the user a slow tool/LLM turn is still alive."""
+        try:
+            while True:
+                await asyncio.sleep(12)
+                await self._send_event(ToolStatusEvent(
+                    session_id=self._session_id(), turn_id=turn_id,
+                    tool_name="assistant", status="running",
+                    detail="Still working on that…",
+                ))
+        except asyncio.CancelledError:
+            pass
+
     async def generate_and_stream_response(self):
         turn_id = self.turn_id
         full_assistant_response = ""
         audio_started = False
+        progress_task = asyncio.create_task(self._progress_updates(turn_id))
         try:
             generation_id = self.session.generation_id
             self.response_id = str(uuid4())
@@ -840,11 +865,24 @@ class PipelineOrchestrator:
                     text="",
                     is_final=True,
                 ))
+            else:
+                # Never die silently after a long wait: speak the error.
+                message = str(exc) if getattr(exc, "code", None) else "Sorry, something went wrong. Please try again."
+                try:
+                    if self.state != "LISTENING":
+                        await self._set_state("LISTENING")
+                    await self._speak_text(message, turn_id=turn_id)
+                except Exception:
+                    await self._send_event(ResponseTextDeltaEvent(
+                        session_id=self._session_id(), turn_id=turn_id,
+                        response_id=self.response_id, text=message, is_final=True,
+                    ))
             if self.state != "LISTENING":
                 await self._set_state("LISTENING")
                 await self._send_state("listening")
             self.accumulated_transcript = ""
         finally:
+            progress_task.cancel()
             if (
                 getattr(self, "current_task", None) is asyncio.current_task()
                 and self.state not in ("LISTENING", "INTERRUPTING")
