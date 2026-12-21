@@ -258,7 +258,7 @@ async def audio_websocket_endpoint(websocket: WebSocket):
                         )
                         continue
                     if (
-                        event.type not in {"hello", "audio_format", "ping", "audio_frame", "cancel", "flush", "tool_confirmation_response", "user_text"}
+                        event.type not in {"hello", "audio_format", "ping", "audio_frame", "cancel", "flush", "tool_confirmation_response", "user_text", "client_metrics"}
                         and event.generation_id
                         and event.generation_id != websocket.scope["voice_generation_id"]
                     ):
@@ -329,6 +329,15 @@ async def audio_websocket_endpoint(websocket: WebSocket):
                         task.add_done_callback(orchestrator._confirmation_tasks.discard)
                     elif isinstance(event, UserTextEvent):
                         await orchestrator.handle_text_input(event.text)
+                    elif event.type == "client_metrics":
+                        # Browser mic diagnostics (track label/settings,
+                        # silence detection). Log-only; never affects the
+                        # turn. Values are bounded by the message size cap.
+                        logger.info(
+                            "Client metrics session=%s %s",
+                            session_id,
+                            {k: str(v)[:160] for k, v in list(event.metrics.items())[:20]},
+                        )
                 except (ValueError, json.JSONDecodeError) as protocol_error:
                     # One malformed message must not kill the session or leak
                     # internal validation details to the user.

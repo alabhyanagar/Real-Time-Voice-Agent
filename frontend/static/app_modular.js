@@ -28,7 +28,7 @@ const ragDocList = $('rag-doc-list');
 const ragStatus = $('rag-status');
 const telemetry = new TelemetryPanel($('telemetry-values'));
 const state = new SessionState();
-const audio = new AudioClient({ onFrame: sendAudioFrame });
+const audio = new AudioClient({ onFrame: sendAudioFrame, onTrackEvent: handleMicTrackEvent });
 
 let socket = null;
 let protocol = null;
@@ -39,6 +39,15 @@ let currentResponse = null;
 let pendingTextQueue = [];
 let toolCallCounter = 0;
 let micDesired = false;
+// Only force an exact deviceId after the user explicitly picks a mic.
+// Defaulting to the first enumerated device can select a silent input
+// (line-in, virtual device, muted Realtek) instead of the system default.
+let explicitDeviceId = '';
+let silentSinceMs = null;
+let silenceWarned = false;
+let micWarningShown = false;
+const SILENCE_WARN_AFTER_MS = 3000;
+const SILENCE_RMS_THRESHOLD = 0.0005;
 const uploadedDocs = [];
 
 toggleButton?.addEventListener('click', () => (state.connected ? disconnect(true) : connect({ withMic: true })));
@@ -59,9 +68,12 @@ muteButton?.addEventListener('click', () => {
 });
 
 deviceSelect?.addEventListener('change', async () => {
+    explicitDeviceId = deviceSelect.value || '';
+    resetSilenceMonitor();
     if (!state.connected) return;
     try {
-        await audio.start(deviceSelect.value);
+        await audio.start(explicitDeviceId);
+        reportMicDiagnostics('device_switch');
     } catch (error) {
         showError(`Could not switch microphone: ${error.message}`);
     }
@@ -97,12 +109,25 @@ async function populateDevices() {
     if (!deviceSelect) return;
     const devices = await audio.devices();
     deviceSelect.replaceChildren();
-    devices.forEach((device, index) => {
-        const option = document.createElement('option');
-        option.value = device.deviceId;
-        option.textContent = device.label || `Microphone ${index + 1}`;
-        deviceSelect.appendChild(option);
-    });
+    const defaultOption = document.createElement('option');
+    defaultOption.value = '';
+    defaultOption.textContent = 'System default microphone';
+    deviceSelect.appendChild(defaultOption);
+    devices
+        .filter((device) => device.deviceId && device.deviceId !== 'default')
+        .forEach((device, index) => {
+            const option = document.createElement('option');
+            option.value = device.deviceId;
+            option.textContent = device.label || `Microphone ${index + 1}`;
+            deviceSelect.appendChild(option);
+        });
+    // Keep the user's explicit choice; otherwise stay on system default
+    // rather than silently adopting the first enumerated device.
+    deviceSelect.value = explicitDeviceId;
+    if (deviceSelect.value !== explicitDeviceId) {
+        explicitDeviceId = '';
+        deviceSelect.value = '';
+    }
 }
 
 async function connect({ withMic = true } = {}) {
@@ -117,7 +142,8 @@ async function connect({ withMic = true } = {}) {
     try {
         if (withMic) {
             try {
-                await audio.start(deviceSelect?.value || '');
+                resetSilenceMonitor();
+                await audio.start(explicitDeviceId);
                 await populateDevices();
                 micActive = true;
             } catch (micErr) {
@@ -205,7 +231,86 @@ function disconnect(intentional = false) {
     toggleButton.classList.add('bg-cyan-500', 'hover:bg-cyan-400', 'text-slate-950');
 }
 
+function frameRms(buffer) {
+    const samples = new Int16Array(buffer);
+    if (!samples.length) return 0;
+    let sum = 0;
+    for (let i = 0; i < samples.length; i++) {
+        const v = samples[i] / 32768;
+        sum += v * v;
+    }
+    return Math.sqrt(sum / samples.length);
+}
+
+function resetSilenceMonitor() {
+    silentSinceMs = null;
+    silenceWarned = false;
+    if (micWarningShown) {
+        micWarningShown = false;
+        clearError();
+    }
+}
+
+function reportMicDiagnostics(reason, extra = {}) {
+    const metrics = { mic_event: reason, ...audio.trackDiagnostics(), ...extra };
+    console.info('[mic] diagnostic', metrics);
+    // client_metrics is part of the existing protocol; server logs it.
+    send('client_metrics', { metrics });
+}
+
+function handleMicTrackEvent(kind, diagnostics) {
+    console.warn('[mic] track event', kind, diagnostics);
+    reportMicDiagnostics(`track_${kind}`);
+    if (kind === 'muted' || kind === 'ended') {
+        showMicWarning(
+            `Microphone ${kind === 'muted' ? 'is muted' : 'stopped'} (${diagnostics.mic_track_label}). ` +
+            'Unmute it in Windows sound settings / the browser, or pick another mic from the Mic dropdown.'
+        );
+    } else if (kind === 'unmuted') {
+        resetSilenceMonitor();
+    }
+}
+
+function showMicWarning(message) {
+    micWarningShown = true;
+    errorBanner.textContent = message;
+    errorBanner.hidden = false;
+    privacyIndicator.textContent = 'Microphone silent — check selected mic / mute';
+    liveAnnouncement.textContent = message;
+}
+
+function monitorSilence(buffer) {
+    if (!micDesired || audio.muted) {
+        silentSinceMs = null;
+        return;
+    }
+    const rms = frameRms(buffer);
+    if (rms >= SILENCE_RMS_THRESHOLD) {
+        if (micWarningShown) {
+            console.info('[mic] audio signal detected again, rms=', rms.toFixed(4));
+            privacyIndicator.textContent = 'Microphone active • audio streams to the assistant';
+        }
+        resetSilenceMonitor();
+        return;
+    }
+    const now = performance.now();
+    if (silentSinceMs === null) silentSinceMs = now;
+    if (!silenceWarned && now - silentSinceMs >= SILENCE_WARN_AFTER_MS) {
+        silenceWarned = true;
+        const diag = audio.trackDiagnostics();
+        const alternatives = Math.max(0, (deviceSelect?.options.length || 1) - 1);
+        reportMicDiagnostics('silence_detected', { mic_silent_ms: Math.round(now - silentSinceMs), mic_rms: Number(rms.toFixed(6)) });
+        showMicWarning(
+            `No sound is coming from the microphone "${diag.mic_track_label}" — the assistant hears silence. ` +
+            'Check that this is the right mic in the Mic dropdown' +
+            (alternatives > 1 ? ` (${alternatives} inputs available — try another one)` : '') +
+            ', that it is not muted in Windows sound settings or the browser tab, and that the correct input device is selected in Windows.'
+        );
+    }
+}
+
 function sendAudioFrame(buffer, frameIndex) {
+    monitorSilence(buffer);
     if (!protocol || !socket || socket.readyState !== WebSocket.OPEN || socket.bufferedAmount > 256 * 1024) return;
     send('audio_frame', { byte_length: buffer.byteLength, frame_index: frameIndex });
     socket.send(buffer);
@@ -227,6 +332,7 @@ function handleServerMessage(data) {
         const resumeToken = priorSessionId && priorSessionId === data.session_id ? priorSessionId : undefined;
         send('hello', { client_name: 'web', client_version: '2.0.0', resume_token: resumeToken });
         send('audio_format', { format: data.audio_format });
+        if (micDesired) reportMicDiagnostics('session_start');
         while (pendingTextQueue.length > 0) {
             const queued = pendingTextQueue.shift();
             send('user_text', { text: queued });
@@ -664,3 +770,4 @@ if (deleteDataBtn) {
 
 loadCapabilities();
 refreshGoogleStatus();
+populateDevices().catch(() => {});
