@@ -17,7 +17,9 @@ def build_chat_model(config: Settings = settings):
         # gpt-oss is a reasoning model: low effort cuts silent thinking
         # time before tool calls/first token in voice turns.
         if "gpt-oss" in model:
-            kwargs["model_kwargs"] = {"reasoning_effort": "low"}
+            # ChatGroq requires reasoning_effort as an explicit parameter,
+            # not inside model_kwargs (validation error otherwise).
+            kwargs["reasoning_effort"] = "low"
         return ChatGroq(model=model, api_key=config.GROQ_API_KEY, **kwargs)
     if provider == "gemini":
         from langchain_google_genai import ChatGoogleGenerativeAI
