@@ -36,30 +36,6 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-@app.middleware("http")
-async def content_security_policy(request, call_next):
-    """CSP for the web UI and Swagger docs.
-
-    Tailwind Play CDN compiles utilities in-browser, hence
-    'unsafe-eval'/'unsafe-inline' for scripts/styles; everything else
-    is same-origin. Swagger UI assets come from jsDelivr.
-    """
-    response = await call_next(request)
-    response.headers.setdefault(
-        "Content-Security-Policy",
-        "default-src 'self'; "
-        "script-src 'self' https://cdn.tailwindcss.com https://cdn.jsdelivr.net 'unsafe-inline' 'unsafe-eval'; "
-        "style-src 'self' https://cdn.jsdelivr.net 'unsafe-inline'; "
-        "img-src 'self' data: https://fastapi.tiangolo.com; "
-        "connect-src 'self' ws: wss:; "
-        "font-src 'self' data:; "
-        "object-src 'none'; base-uri 'self'; frame-ancestors 'self'",
-    )
-    response.headers.setdefault("X-Content-Type-Options", "nosniff")
-    response.headers.setdefault("Referrer-Policy", "same-origin")
-    return response
-
-
 # Configure strict CORS settings
 app.add_middleware(
     CORSMiddleware,

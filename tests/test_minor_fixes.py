@@ -146,24 +146,23 @@ class PackagingAndDocsTests(unittest.TestCase):
         self.assertNotIn("Steps 0–16 are complete", readme)
 
 
-class CdnHardeningTests(unittest.TestCase):
-    def test_pages_pin_tailwind_with_sri_and_fallback(self):
+class OldInterfaceTests(unittest.TestCase):
+    """Regression: SRI+crossorigin blocked Tailwind (CDN sends no CORS
+    header) and fallback.css changed the look. Old interface restored."""
+
+    def test_pages_use_original_tailwind_cdn(self):
         for page in ("index.html", "privacy.html", "support.html"):
             html = (ROOT / "frontend" / page).read_text()
-            self.assertIn("https://cdn.tailwindcss.com/3.4.17", html, page)
-            self.assertIn('integrity="sha384-', html, page)
-            self.assertIn('crossorigin="anonymous"', html, page)
-            self.assertIn("/static/fallback.css", html, page)
-        self.assertTrue((ROOT / "frontend/static/fallback.css").exists())
+            self.assertIn('<script src="https://cdn.tailwindcss.com"></script>', html, page)
+            self.assertNotIn("integrity=", html, page)
+            self.assertNotIn("fallback.css", html, page)
+        self.assertFalse((ROOT / "frontend/static/fallback.css").exists())
 
-    def test_csp_header_and_page_load(self):
+    def test_no_csp_header_blocking_ui(self):
         with TestClient(app) as client:
             resp = client.get("/")
             self.assertEqual(resp.status_code, 200)
-            csp = resp.headers.get("content-security-policy", "")
-            self.assertIn("default-src 'self'", csp)
-            self.assertIn("https://cdn.tailwindcss.com", csp)
-            self.assertEqual(client.get("/static/fallback.css").status_code, 200)
+            self.assertNotIn("content-security-policy", resp.headers)
 
 
 class AlreadyFixedMinorsTests(unittest.TestCase):

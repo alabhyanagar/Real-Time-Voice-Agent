@@ -505,13 +505,31 @@ class PipelineOrchestrator:
         # 16 kHz 16-bit mono: 32000 bytes per second of audio.
         self._stt_audio_seconds += len(audio_chunk) / 32000.0
         await self._warn_voice_unavailable()
+        # Recover from a stuck non-listening state with no live response
+        # task; otherwise audio would never reach STT again and the
+        # assistant would silently ignore the user forever.
+        if self.state in ("PROCESSING", "SPEAKING", "INTERRUPTING", "ERROR"):
+            task = getattr(self, "current_task", None)
+            if task is None or task.done():
+                logger.warning("Recovering stuck state %s to LISTENING", self.state)
+                try:
+                    await self._set_state("LISTENING")
+                    await self._send_state("listening")
+                except Exception as exc:
+                    logger.warning("State recovery failed: %s", exc)
+                    self.state = "LISTENING"
         try:
             speech_prob = self.vad.process_chunk(audio_chunk)
             self.vad.turn_detector.process(speech_prob)
             is_speech = self.vad.turn_detector.speaking
         except Exception as exc:
-            logger.error("VAD processing error: %s", exc)
-            return
+            # VAD is advisory (barge-in is manual by design); a VAD
+            # failure must never starve Deepgram of audio.
+            if not getattr(self, "_vad_error_logged", False):
+                self._vad_error_logged = True
+                logger.error("VAD processing error (audio still forwarded to STT): %s", exc)
+            speech_prob = 0.0
+            is_speech = False
 
         if (
             getattr(settings, "BARGE_IN_ENABLED", False)
@@ -523,10 +541,15 @@ class PipelineOrchestrator:
             logger.info("Barge-in detected; interrupting agent speech.")
             await self.interrupt(preserve_vad=True)
 
-        if self.state == "LISTENING" and self.stt.is_connected:
+        if self.state in ("LISTENING", "USER_SPEAKING") and self.stt.is_connected:
+            if not getattr(self, "_audio_forwarded_logged", False):
+                self._audio_forwarded_logged = True
+                logger.info("Forwarding microphone audio to Deepgram STT.")
             await self.stt.send_audio(audio_chunk)
 
     async def handle_transcript(self, text: str, is_final: bool):
+        if is_final and text.strip():
+            logger.info("Final transcript received: %r", text.strip()[:120])
         self.accumulated_transcript = text
         await self._send_event(TranscriptEvent(
             session_id=self._session_id(),
