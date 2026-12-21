@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import datetime
 import logging
 import threading
@@ -19,10 +18,18 @@ class QuotaExceededError(ValueError):
 
 
 class QuotaManager:
-    """Tracks and enforces turn, voice minute, and search quotas."""
+    """Tracks and enforces turn, voice minute, and search quotas.
 
-    def __init__(self, redis_client: Any = None):
+    Counters live in Redis when configured, otherwise in the durable
+    local SQLite store (when ``durable=True``) so a restart does not
+    reset the day's usage. Plain construction stays in-process, which
+    keeps unit tests isolated.
+    """
+
+    def __init__(self, redis_client: Any = None, *, durable: bool = False, store: Any = None):
         self.redis = redis_client
+        self._durable = durable
+        self._store = store
         self._local_counts: dict[str, float] = {}
         self._lock = threading.Lock()
 
@@ -30,8 +37,57 @@ class QuotaManager:
     def _today_str() -> str:
         return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
 
-    def _get_redis(self):
-        return self.redis or getattr(runtime_resources, "redis", None)
+    def _get_client(self):
+        """Return a Redis-like client (Redis or local SQLite), or None."""
+        client = self.redis or getattr(runtime_resources, "redis", None)
+        if client is not None:
+            return client
+        if self._store is not None:
+            return self._store
+        if self._durable and getattr(settings, "LOCAL_STATE_PERSISTENCE", True):
+            try:
+                from backend.core.local_state import get_local_state_store
+
+                self._store = get_local_state_store()
+                return self._store
+            except Exception as exc:  # pragma: no cover - disk failure path
+                logger.warning("Local quota store unavailable; using in-process counts: %s", exc)
+        return None
+
+    async def _increment(self, key: str, amount: float) -> float:
+        client = self._get_client()
+        if client is not None:
+            try:
+                if amount == 1:
+                    current = await client.incr(key)
+                else:
+                    current = await client.incrbyfloat(key, amount)
+                if float(current) == float(amount):
+                    await client.expire(key, 86400 * 2)
+                return float(current)
+            except Exception as exc:
+                logger.warning("Quota increment failed; using local fallback: %s", exc)
+        with self._lock:
+            value = max(0.0, self._local_counts.get(key, 0.0) + amount)
+            self._local_counts[key] = value
+            return value
+
+    async def _peek(self, key: str) -> float:
+        client = self._get_client()
+        if client is not None:
+            try:
+                value = await client.get(key)
+                return float(value) if value is not None else 0.0
+            except Exception as exc:
+                logger.warning("Quota read failed; using local fallback: %s", exc)
+        with self._lock:
+            return self._local_counts.get(key, 0.0)
+
+    async def _check(self, key: str, amount: float, limit: float, message: str) -> tuple[bool, str]:
+        current = await self._increment(key, amount)
+        if current > limit:
+            return False, message
+        return True, ""
 
     async def check_turn(self, user_id: str) -> tuple[bool, str]:
         """Check if user has remaining turns today and increment if allowed."""
@@ -39,24 +95,27 @@ class QuotaManager:
             return True, ""
         key = f"quota:{user_id}:{self._today_str()}:turns"
         limit = settings.QUOTA_MAX_TURNS_PER_DAY
-        client = self._get_redis()
-        if client is not None:
-            try:
-                current = await client.incr(key)
-                if current == 1:
-                    await client.expire(key, 86400 * 2)
-                if current > limit:
-                    return False, f"Daily turn limit of {limit} turns reached. Please try again tomorrow."
-                return True, ""
-            except Exception as exc:
-                logger.warning("Redis quota increment failed; using local fallback: %s", exc)
+        return await self._check(
+            key, 1, limit,
+            f"Daily turn limit of {limit} turns reached. Please try again tomorrow.",
+        )
 
-        with self._lock:
-            val = self._local_counts.get(key, 0) + 1
-            self._local_counts[key] = val
-            if val > limit:
-                return False, f"Daily turn limit of {limit} turns reached. Please try again tomorrow."
+    async def peek_turn(self, user_id: str) -> tuple[bool, str]:
+        """Report whether a turn would be allowed, without counting it."""
+        if not settings.QUOTA_ENABLED or not user_id:
             return True, ""
+        key = f"quota:{user_id}:{self._today_str()}:turns"
+        limit = settings.QUOTA_MAX_TURNS_PER_DAY
+        if await self._peek(key) >= limit:
+            return False, f"Daily turn limit of {limit} turns reached. Please try again tomorrow."
+        return True, ""
+
+    async def refund_turn(self, user_id: str) -> None:
+        """Give back one counted turn (failed/unconfigured turns are free)."""
+        if not settings.QUOTA_ENABLED or not user_id:
+            return
+        key = f"quota:{user_id}:{self._today_str()}:turns"
+        await self._increment(key, -1)
 
     async def check_search(self, user_id: str) -> tuple[bool, str]:
         """Check if user has remaining web searches today and increment if allowed."""
@@ -64,24 +123,10 @@ class QuotaManager:
             return True, ""
         key = f"quota:{user_id}:{self._today_str()}:searches"
         limit = settings.QUOTA_MAX_SEARCHES_PER_DAY
-        client = self._get_redis()
-        if client is not None:
-            try:
-                current = await client.incr(key)
-                if current == 1:
-                    await client.expire(key, 86400 * 2)
-                if current > limit:
-                    return False, f"Daily web search limit of {limit} queries reached. Please try again tomorrow."
-                return True, ""
-            except Exception as exc:
-                logger.warning("Redis quota increment failed; using local fallback: %s", exc)
-
-        with self._lock:
-            val = self._local_counts.get(key, 0) + 1
-            self._local_counts[key] = val
-            if val > limit:
-                return False, f"Daily web search limit of {limit} queries reached. Please try again tomorrow."
-            return True, ""
+        return await self._check(
+            key, 1, limit,
+            f"Daily web search limit of {limit} queries reached. Please try again tomorrow.",
+        )
 
     async def check_voice_duration(self, user_id: str, duration_seconds: float) -> tuple[bool, str]:
         """Check if user has remaining voice minutes today."""
@@ -89,24 +134,10 @@ class QuotaManager:
             return True, ""
         key = f"quota:{user_id}:{self._today_str()}:voice_sec"
         limit_seconds = settings.QUOTA_MAX_VOICE_MINUTES_PER_DAY * 60.0
-        client = self._get_redis()
-        if client is not None:
-            try:
-                current = await client.incrbyfloat(key, duration_seconds)
-                if current == duration_seconds:
-                    await client.expire(key, 86400 * 2)
-                if current > limit_seconds:
-                    return False, f"Daily voice limit of {settings.QUOTA_MAX_VOICE_MINUTES_PER_DAY} minutes reached."
-                return True, ""
-            except Exception as exc:
-                logger.warning("Redis quota voice increment failed; using local fallback: %s", exc)
-
-        with self._lock:
-            val = self._local_counts.get(key, 0.0) + duration_seconds
-            self._local_counts[key] = val
-            if val > limit_seconds:
-                return False, f"Daily voice limit of {settings.QUOTA_MAX_VOICE_MINUTES_PER_DAY} minutes reached."
-            return True, ""
+        return await self._check(
+            key, duration_seconds, limit_seconds,
+            f"Daily voice limit of {settings.QUOTA_MAX_VOICE_MINUTES_PER_DAY} minutes reached.",
+        )
 
 
-quota_manager = QuotaManager()
+quota_manager = QuotaManager(durable=True)

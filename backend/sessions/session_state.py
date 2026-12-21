@@ -25,7 +25,8 @@ ALLOWED_TRANSITIONS = {
     SessionState.CONNECTING: {SessionState.LISTENING, SessionState.ERROR, SessionState.CLOSED},
     SessionState.LISTENING: {SessionState.USER_SPEAKING, SessionState.PROCESSING, SessionState.INTERRUPTING, SessionState.ERROR, SessionState.CLOSED},
     SessionState.USER_SPEAKING: {SessionState.LISTENING, SessionState.PROCESSING, SessionState.INTERRUPTING, SessionState.ERROR, SessionState.CLOSED},
-    SessionState.PROCESSING: {SessionState.TOOL_PENDING, SessionState.SPEAKING, SessionState.INTERRUPTING, SessionState.ERROR, SessionState.CLOSED},
+    # PROCESSING -> LISTENING is the text-only completion path (no audio).
+    SessionState.PROCESSING: {SessionState.TOOL_PENDING, SessionState.SPEAKING, SessionState.LISTENING, SessionState.INTERRUPTING, SessionState.ERROR, SessionState.CLOSED},
     SessionState.TOOL_PENDING: {SessionState.TOOL_RUNNING, SessionState.INTERRUPTING, SessionState.ERROR, SessionState.CLOSED},
     SessionState.TOOL_RUNNING: {SessionState.PROCESSING, SessionState.SPEAKING, SessionState.INTERRUPTING, SessionState.ERROR, SessionState.CLOSED},
     SessionState.SPEAKING: {SessionState.LISTENING, SessionState.INTERRUPTING, SessionState.ERROR, SessionState.CLOSED},

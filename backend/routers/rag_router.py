@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
+
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
@@ -13,7 +16,9 @@ router = APIRouter(prefix="/rag", tags=["rag"])
 
 class DocumentUpload(BaseModel):
     filename: str = Field(min_length=1, max_length=240)
-    text: str = Field(min_length=1)
+    text: str = Field(default="", max_length=20_000_000)
+    # Binary documents (PDF) travel base64-encoded; text stays plain.
+    content_base64: str | None = Field(default=None, max_length=30_000_000)
     content_type: str | None = None
     source_id: str | None = Field(default=None, max_length=128)
     access_policy: str = "private"
@@ -39,9 +44,18 @@ def _tenant(claims: dict) -> str:
 async def upload_document(request: Request, document: DocumentUpload):
     claims = _claims(request)
     retriever = get_default_retriever()
+    if document.content_base64:
+        try:
+            raw = base64.b64decode(document.content_base64, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="Uploaded file data is not valid base64") from exc
+    elif document.text:
+        raw = document.text.encode("utf-8")
+    else:
+        raise HTTPException(status_code=400, detail="Document is empty")
     try:
         result = await DocumentIngestor(store=retriever.store).ingest(
-            document.text.encode("utf-8"),
+            raw,
             filename=document.filename,
             content_type=document.content_type,
             source_id=document.source_id,
@@ -73,7 +87,9 @@ async def delete_document(request: Request, source_id: str):
     claims = _claims(request)
     if not source_id or len(source_id) > 128:
         raise HTTPException(status_code=400, detail="Invalid source ID")
-    await get_default_retriever().store.delete_source(
+    removed = await get_default_retriever().store.delete_source(
         user_id=str(claims["sub"]), tenant_id=_tenant(claims), source_id=source_id,
     )
-    return {"deleted": True, "source_id": source_id}
+    if not removed:
+        raise HTTPException(status_code=404, detail="Document not found")
+    return {"deleted": True, "source_id": source_id, "chunks_removed": removed}

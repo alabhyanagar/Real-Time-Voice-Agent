@@ -46,9 +46,9 @@ def _extract(raw: bytes, filename: str, content_type: str | None) -> tuple[str, 
 
             text = "\n".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(raw)).pages)
         except ImportError as exc:
-            raise IngestionError("PDF ingestion requires the optional pypdf dependency") from exc
+            raise IngestionError("PDF support is not available on this server. Please upload a text, Markdown, or JSON document instead.") from exc
         except Exception as exc:
-            raise IngestionError("PDF text extraction failed") from exc
+            raise IngestionError("That PDF could not be read. It may be scanned images only or password-protected.") from exc
     else:
         try:
             text = raw.decode("utf-8")
@@ -136,4 +136,4 @@ class DocumentIngestor:
             for index, chunk in enumerate(chunks)
         ]
         await self.store.upsert(records)
-        return {"source_id": source_id, "filename": filename, "document_type": document_type, "chunks": len(records), "uploaded_at": uploaded_at}
+        return {"source_id": source_id, "filename": filename, "document_type": document_type, "chunks": len(records), "chunks_added": len(records), "uploaded_at": uploaded_at}

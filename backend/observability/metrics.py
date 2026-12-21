@@ -175,13 +175,17 @@ class MetricsCollector:
     # ------------------------------------------------------------------
 
     def start(self) -> None:
-        """Subscribe to TurnEventBus. Must be called inside a running loop."""
+        """Subscribe to TurnEventBus. Idempotent across lifespan restarts."""
+        if getattr(self, "_started", False):
+            return
+        self._started = True
         unsub = self._bus.subscribe(self._handle_event)
         self._unsubscribe.append(unsub)
         logger.info("MetricsCollector started.")
 
     def stop(self) -> None:
         """Unsubscribe from TurnEventBus."""
+        self._started = False
         for fn in self._unsubscribe:
             fn()
         self._unsubscribe.clear()

@@ -9,6 +9,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from backend.core.config import settings
 from backend.core.security import authenticate_http
 from backend.integrations.google_oauth import OAuthError, get_default_google_oauth_service
+from backend.routers.oauth_pages import oauth_connected_page, oauth_error_page
 
 router = APIRouter(prefix="/oauth/google", tags=["google-oauth"])
 
@@ -46,6 +47,13 @@ async def google_oauth_start(request: Request, scopes: str, redirect: bool = Fal
     try:
         payload = await asyncio.to_thread(oauth.authorization_url, user_id, requested)
     except OAuthError as exc:
+        if redirect:
+            # Popup flow: human page, not raw JSON.
+            return oauth_error_page(
+                "Google Workspace",
+                "Google sign-in is not set up on this server yet. "
+                "Add GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET to .env and restart.",
+            )
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if redirect:
         return RedirectResponse(url=payload["authorization_url"], status_code=302)
@@ -75,27 +83,12 @@ async def google_oauth_callback(
     oauth = get_default_google_oauth_service()
     pending = await asyncio.to_thread(oauth.states.peek, state)
     if pending is None:
-        raise HTTPException(status_code=400, detail="OAuth state is missing or expired")
+        return oauth_error_page("Google Workspace", "This sign-in link has expired. Please start the connection again from the Voice Agent.")
     try:
         await asyncio.to_thread(oauth.exchange_code, user_id=pending.user_id, state=state, code=code)
-    except OAuthError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return HTMLResponse(content="""<!DOCTYPE html>
-<html lang="en">
-<head><meta charset="utf-8"><title>Google Workspace Connected</title></head>
-<body style="font-family:system-ui,sans-serif;background:#020617;color:#e2e8f0;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;">
-  <div style="text-align:center;padding:24px;border:1px solid #334155;border-radius:12px;background:#0f172a;">
-    <h2 style="margin:0 0 8px;color:#22d3ee;">Google Workspace Connected</h2>
-    <p style="margin:0;font-size:14px;color:#94a3b8;">You can close this tab and return to the Voice Agent.</p>
-  </div>
-  <script>
-    if (window.opener) {
-      window.opener.postMessage({ type: "google_oauth_connected" }, window.location.origin);
-      setTimeout(() => window.close(), 1200);
-    }
-  </script>
-</body>
-</html>""")
+    except OAuthError:
+        return oauth_error_page("Google Workspace", "Google sign-in could not be completed. Please try connecting again.")
+    return oauth_connected_page("Google Workspace", "google_oauth_connected")
 
 
 @router.post("/revoke")

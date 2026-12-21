@@ -79,13 +79,22 @@ class RAGStore:
             existing = [record for record in self._fallback_records() if record.get("id") not in {item["id"] for item in records}]
             self._write_fallback(existing + [{**record, "embedding": _embedding(str(record["text"]))} for record in records])
 
-    async def delete_source(self, *, user_id: str, tenant_id: str, source_id: str) -> None:
+    async def delete_source(self, *, user_id: str, tenant_id: str, source_id: str) -> int:
+        """Delete a source; return how many chunks were removed."""
+        where = {"$and": [{"user_id": user_id}, {"tenant_id": tenant_id}, {"source_id": source_id}]}
         if self.collection is not None:
-            self.collection.delete(where={"$and": [{"user_id": user_id}, {"tenant_id": tenant_id}, {"source_id": source_id}]})
-            return
+            existing = self.collection.get(where=where)
+            count = len(existing.get("ids") or [])
+            if count:
+                self.collection.delete(where=where)
+            return count
         with self._lock:
-            keep = [record for record in self._fallback_records() if not (record.get("metadata", {}).get("user_id") == user_id and record.get("metadata", {}).get("tenant_id") == tenant_id and record.get("metadata", {}).get("source_id") == source_id)]
-            self._write_fallback(keep)
+            records = self._fallback_records()
+            keep = [record for record in records if not (record.get("metadata", {}).get("user_id") == user_id and record.get("metadata", {}).get("tenant_id") == tenant_id and record.get("metadata", {}).get("source_id") == source_id)]
+            removed = len(records) - len(keep)
+            if removed:
+                self._write_fallback(keep)
+            return removed
 
     async def query(self, *, user_id: str, tenant_id: str, query: str, top_k: int = 5) -> list[dict[str, object]]:
         if not query.strip() or top_k <= 0:
@@ -123,6 +132,11 @@ class RAGRetriever:
     async def retrieve(self, query: str, *, user_id: str, tenant_id: str, conversation: list[dict[str, str]] | None = None, top_k: int = 5) -> dict[str, object]:
         rewritten = await self.rewriter.rewrite(query, conversation)
         results = await self.store.query(user_id=user_id, tenant_id=tenant_id, query=rewritten, top_k=top_k)
+        # Relevance threshold: hashed-embedding scores for unrelated
+        # documents sit near 0.08 while relevant hits score ~0.3-0.6.
+        # Below-threshold chunks must not be cited or fed to the model.
+        min_score = float(getattr(settings, "RAG_MIN_SCORE", 0.2))
+        results = [r for r in results if float(r.get("score", 0.0)) >= min_score]
         context, citations = build_cited_context(results)
         return {"query": query, "rewritten_query": rewritten, "results": results, "context": context, "citations": citations}
 

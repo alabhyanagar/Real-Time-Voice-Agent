@@ -1,9 +1,19 @@
+import asyncio
 import logging
 import httpx
 from typing import AsyncGenerator
 from backend.core.config import settings
 
 logger = logging.getLogger("uvicorn.error")
+
+
+class TTSProviderError(RuntimeError):
+    """Configured TTS providers failed; the user must be told."""
+
+    def __init__(self, message: str, *, code: str = "TTS_FAILURE"):
+        super().__init__(message)
+        self.code = code
+        self.retryable = True
 
 class TTSService:
     def __init__(self):
@@ -17,9 +27,19 @@ class TTSService:
         self._elevenlabs_disabled = False
         self._client: httpx.AsyncClient | None = None
 
+    @property
+    def is_configured(self) -> bool:
+        """True when at least one TTS provider key is present."""
+        return bool((self.elevenlabs_api_key or "").strip() or (self.deepgram_api_key or "").strip())
+
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient(timeout=20.0)
+            self._client = httpx.AsyncClient(timeout=httpx.Timeout(
+                connect=float(getattr(settings, "PROVIDER_CONNECT_TIMEOUT_SECONDS", 5.0)),
+                read=float(getattr(settings, "PROVIDER_READ_TIMEOUT_SECONDS", 20.0)),
+                write=float(getattr(settings, "PROVIDER_READ_TIMEOUT_SECONDS", 20.0)),
+                pool=float(getattr(settings, "PROVIDER_CONNECT_TIMEOUT_SECONDS", 5.0)),
+            ))
         return self._client
 
     async def close(self) -> None:
@@ -90,18 +110,51 @@ class TTSService:
             if getattr(settings, "TTS_PROVIDER", "elevenlabs") == "deepgram"
             else [("elevenlabs", self._stream_elevenlabs), ("deepgram", self._stream_deepgram)]
         )
+        deadline = float(getattr(settings, "PROVIDER_TURN_TIMEOUT_SECONDS", 30.0))
+        attempted = False
+        failures: list[str] = []
         for name, fn in providers:
             if self._cancelled:
                 return
+            key = self.elevenlabs_api_key if name == "elevenlabs" else self.deepgram_api_key
+            if not (key or "").strip():
+                continue
+            if name == "elevenlabs" and self._elevenlabs_disabled:
+                failures.append("elevenlabs disabled after auth failure")
+                continue
+            attempted = True
             emitted = False
             try:
-                async for chunk in self.align_pcm_chunks(fn(text)):
+                stream = self.align_pcm_chunks(fn(text))
+                iterator = stream.__aiter__()
+                while True:
+                    try:
+                        chunk = await asyncio.wait_for(iterator.__anext__(), timeout=deadline)
+                    except StopAsyncIteration:
+                        break
                     emitted = True
                     yield chunk
                 if emitted:
                     return
+                failures.append(f"{name} returned no audio")
+            except asyncio.TimeoutError:
+                if emitted:
+                    return
+                failures.append(f"{name} timed out")
+                logger.warning("%s TTS stream timed out after %.0fs", name, deadline)
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
+                if emitted:
+                    return
+                failures.append(f"{name}: {exc}")
                 logger.warning("%s TTS stream failed: %s", name, exc)
+        if attempted and not self._cancelled:
+            # Configured providers all failed: surface it instead of
+            # pretending to speak with zero audio bytes.
+            raise TTSProviderError(
+                "Speech output failed (" + "; ".join(failures) + "). Showing the text response instead."
+            )
 
     @staticmethod
     async def _sentences(text_iterator: AsyncGenerator[str, None]) -> AsyncGenerator[str, None]:

@@ -37,6 +37,11 @@ class STTService:
             self.client = DeepgramClient(api_key=self.api_key)
 
     @property
+    def is_configured(self) -> bool:
+        """True when a Deepgram API key is present, so voice input can work."""
+        return bool(self.api_key)
+
+    @property
     def is_connected(self) -> bool:
         with self._connection_lock:
             return self._is_connected
@@ -84,9 +89,11 @@ class STTService:
         self._thread = threading.Thread(target=self._run_listener, daemon=True)
         self._thread.start()
 
-        # Await connection ready event without blocking asyncio event loop
+        # Await connection ready event without blocking asyncio event loop.
+        # Bounded so a bad key / unreachable provider cannot hang startup.
+        connect_timeout = float(getattr(settings, "PROVIDER_CONNECT_TIMEOUT_SECONDS", 5.0)) + 1.0
         try:
-            connected = await asyncio.to_thread(self._ready_event.wait, timeout=6.0)
+            connected = await asyncio.to_thread(self._ready_event.wait, timeout=connect_timeout)
             if not connected or not self.is_connected:
                 error = self._connection_error or "Unknown connection error"
                 logger.error("Timed out or failed while connecting to Deepgram Live STT: %s", error)

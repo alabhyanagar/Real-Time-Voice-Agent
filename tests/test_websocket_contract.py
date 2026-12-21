@@ -28,6 +28,7 @@ class FakeWebSocket:
     def __init__(self):
         self.client = SimpleNamespace(host="baseline-test")
         self.headers = {}
+        self.query_params = {"session_id": "s-1"}
         self.messages = [
             {"bytes": b"\x00\x00" * 4},
             {"text": '{"type":"ping","protocol_version":"1.0","session_id":"s-1","turn_id":"t-1"}'},

@@ -36,6 +36,8 @@ from backend.memory.rag import get_default_retriever
 from backend.sessions.session_controller import SessionController
 from backend.sessions.session_state import SessionState
 from backend.sessions.outbound_queue import OutboundQueue
+from backend.observability.metrics import get_metrics
+from backend.observability.cost_tracking import get_cost_tracker
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -70,6 +72,12 @@ class PipelineOrchestrator:
         self._filler_turn_id: Optional[str] = None
         self._pending_confirmations: Dict[str, tuple[str, str]] = {}
         self._speaking_started_at: float = 0.0
+        self._voice_unavailable_warned: set[str] = set()
+        self._send_lock = asyncio.Lock()
+        self._quota_counted_turn: Optional[str] = None
+        self._turn_started_at: float = 0.0
+        self._stt_audio_seconds: float = 0.0
+        self._session_recorded = False
 
     async def _safe_send_json(self, data: dict):
         try:
@@ -100,12 +108,31 @@ class PipelineOrchestrator:
         return sequence
 
     async def _send_event(self, event):
-        """Send a validated protocol event using the connection sequence."""
-        payload = event.model_copy(update={
-            "sequence": self._next_sequence(),
-            "generation_id": self.session.generation_id,
-        }).model_dump(exclude_none=True)
-        await self._safe_send_json(payload)
+        """Send a validated protocol event using the connection sequence.
+
+        Sequence allocation and enqueue happen under one lock so events
+        can never be delivered with regressing sequence numbers, even
+        when the router also sends control events (pong/error/flush).
+        """
+        lock = getattr(self, "_send_lock", None)
+        if lock is None:
+            lock = self._send_lock = asyncio.Lock()
+        async with lock:
+            payload = event.model_copy(update={
+                "sequence": self._next_sequence(),
+                "generation_id": self.session.generation_id,
+            }).model_dump(exclude_none=True)
+            await self._safe_send_json(payload)
+
+    async def send_raw_event(self, payload: dict):
+        """Send a router-built control event through the same writer."""
+        lock = getattr(self, "_send_lock", None)
+        if lock is None:
+            lock = self._send_lock = asyncio.Lock()
+        async with lock:
+            payload = {**payload, "sequence": self._next_sequence()}
+            await self._safe_send_json(payload)
+            return payload["sequence"]
 
     async def _set_state(self, state: str):
         self.state = state.upper()
@@ -186,6 +213,10 @@ class PipelineOrchestrator:
                 prompt=payload.get("prompt", "Confirmation required."),
             ))
             return
+        if status == "completed":
+            get_metrics().record_tool_success(name)
+        elif status == "failed":
+            get_metrics().record_tool_failure(name)
         await self._send_event(ToolStatusEvent(
             session_id=self._session_id(),
             turn_id=self.turn_id,
@@ -283,59 +314,74 @@ class PipelineOrchestrator:
         await self._speak_text(message, turn_id=turn_id)
 
     async def _speak_text(self, message: str, *, turn_id: Optional[str] = None):
-        """Stream TTS audio and final response text for an assistant message."""
+        """Deliver an assistant message as text, plus audio when TTS works.
+
+        The speaking state and audio_start/audio_end are only emitted
+        once real audio bytes arrive; a text-only reply must not fake
+        speaking with zero audio.
+        """
         if not message.strip():
             return
         active_turn_id = turn_id or self.turn_id
         self.response_id = str(uuid4())
+        audio_started = False
+        audio_bytes = 0
         try:
-            # Transition through PROCESSING if coming from LISTENING (valid: LISTENING -> PROCESSING -> SPEAKING)
             if self.state == "LISTENING":
                 await self._set_state("PROCESSING")
                 await self._send_state("processing")
-            await self._set_state("SPEAKING")
-            await self._send_state("speaking")
-            await self._send_event(AudioStartEvent(
-                session_id=self._session_id(),
-                turn_id=active_turn_id,
-                response_id=self.response_id,
-            ))
 
             async def _text_iter():
                 yield message
 
             async for audio_chunk in self.tts.stream_audio_from_text(_text_iter()):
+                if not audio_chunk:
+                    continue
+                if not audio_started:
+                    audio_started = True
+                    self._speaking_started_at = time.monotonic()
+                    await self._set_state("SPEAKING")
+                    await self._send_state("speaking")
+                    await self._send_event(AudioStartEvent(
+                        session_id=self._session_id(),
+                        turn_id=active_turn_id,
+                        response_id=self.response_id,
+                    ))
                 if self.state != "SPEAKING":
                     break
+                audio_bytes += len(audio_chunk)
                 await self._safe_send_bytes(audio_chunk)
 
-            if self.state == "SPEAKING":
+            if audio_started and self.state == "SPEAKING":
                 await self._send_event(AudioEndEvent(
                     session_id=self._session_id(),
                     turn_id=active_turn_id,
                     response_id=self.response_id,
                 ))
-                self.conversation_history.append({"role": "assistant", "content": message})
-                try:
-                    await self.memory.append_turn(
-                        self.session.user_id,
-                        self._session_id(),
-                        role="assistant",
-                        content=message,
-                        turn_id=active_turn_id,
-                        metadata={"response_id": self.response_id, "generation_id": self.session.generation_id},
-                    )
-                except Exception as exc:
-                    logger.warning("Assistant confirmation turn could not be persisted: %s", exc)
-                await self._send_event(ResponseTextDeltaEvent(
-                    session_id=self._session_id(),
+                get_cost_tracker().record_tts_usage(
+                    self._session_id(), getattr(settings, "TTS_PROVIDER", "elevenlabs"), len(message)
+                )
+            self.conversation_history.append({"role": "assistant", "content": message})
+            try:
+                await self.memory.append_turn(
+                    self.session.user_id,
+                    self._session_id(),
+                    role="assistant",
+                    content=message,
                     turn_id=active_turn_id,
-                    response_id=self.response_id,
-                    text=message,
-                    is_final=True,
-                ))
-                await self._set_state("LISTENING")
-                await self._send_state("listening")
+                    metadata={"response_id": self.response_id, "generation_id": self.session.generation_id},
+                )
+            except Exception as exc:
+                logger.warning("Assistant confirmation turn could not be persisted: %s", exc)
+            await self._send_event(ResponseTextDeltaEvent(
+                session_id=self._session_id(),
+                turn_id=active_turn_id,
+                response_id=self.response_id,
+                text=message,
+                is_final=True,
+            ))
+            await self._set_state("LISTENING")
+            await self._send_state("listening")
         except asyncio.CancelledError:
             logger.info("Confirmation TTS task cancelled cleanly.")
         except Exception as exc:
@@ -344,9 +390,9 @@ class PipelineOrchestrator:
                 session_id=self._session_id(),
                 turn_id=active_turn_id,
                 response_id=self.response_id,
-                code="TTS_FAILURE",
+                code=getattr(exc, "code", "TTS_FAILURE"),
                 message="Audio synthesis failed, showing text response.",
-                retryable=False,
+                retryable=True,
             ))
             await self._send_event(ResponseTextDeltaEvent(
                 session_id=self._session_id(),
@@ -357,6 +403,61 @@ class PipelineOrchestrator:
             ))
             await self._set_state("LISTENING")
             await self._send_state("listening")
+
+    def _quota_identity(self) -> str:
+        """Quota bucket: authenticated user, else this session only.
+
+        Anonymous users must not share one daily bucket that a single
+        visitor can exhaust for everyone.
+        """
+        user_id = self.session.user_id
+        if user_id and not user_id.startswith("anonymous"):
+            return user_id
+        return f"anonymous:{self._session_id()}"
+
+    async def _refund_quota_if_counted(self, turn_id: str) -> None:
+        if getattr(self, "_quota_counted_turn", None) == turn_id:
+            self._quota_counted_turn = None
+            try:
+                await quota_manager.refund_turn(self._quota_identity())
+            except Exception as exc:
+                logger.warning("Quota refund failed: %s", exc)
+
+    async def _warn_voice_unavailable(self):
+        """Tell the user once per problem when voice cannot work.
+
+        Without this, missing provider keys, a failed VAD load, or a
+        failed STT connection look like the assistant is listening but
+        ignoring the user.
+        """
+        warned = getattr(self, "_voice_unavailable_warned", None)
+        if not isinstance(warned, set):
+            warned = set()
+            self._voice_unavailable_warned = warned
+        problems = []
+        if not getattr(self.vad, "available", True):
+            problems.append(("VAD_UNAVAILABLE", "Voice detection is unavailable on the server, so spoken input may not be recognised. Text input still works."))
+        stt = getattr(self, "stt", None)
+        if stt is not None and not getattr(stt, "is_configured", True):
+            problems.append(("STT_NOT_CONFIGURED", "Speech recognition is not configured (missing Deepgram API key), so the assistant cannot hear you. Text input still works."))
+        elif stt is not None and getattr(stt, "is_configured", False) and not getattr(stt, "is_connected", True):
+            problems.append(("STT_CONNECTION_FAILED", "Speech recognition could not connect (check the Deepgram API key and network), so the assistant cannot hear you right now. Text input still works."))
+        if not getattr(self.tts, "is_configured", True):
+            problems.append(("TTS_NOT_CONFIGURED", "Speech output is not configured (missing ElevenLabs/Deepgram API key), so replies will be text only."))
+        llm = getattr(self, "llm", None)
+        if llm is not None and not getattr(llm, "is_configured", True):
+            problems.append(("LLM_NOT_CONFIGURED", "The language model is not configured (missing provider API key), so replies are unavailable until it is set up."))
+        for code, message in problems:
+            if code in warned:
+                continue
+            warned.add(code)
+            await self._send_event(ErrorEvent(
+                session_id=self._session_id(),
+                turn_id=self.turn_id,
+                code=code,
+                message=message,
+                retryable=False,
+            ))
 
     async def handle_text_input(self, text: str):
         """Process a client text turn through the same pipeline as finalized STT speech."""
@@ -393,9 +494,17 @@ class PipelineOrchestrator:
             logger.warning("Conversation memory recovery failed: %s", exc)
         await self._set_state("LISTENING")
         await self._send_state("listening")
+        await self._warn_voice_unavailable()
+        if not self._session_recorded:
+            self._session_recorded = True
+            get_metrics().record_session_start(reconnect=bool(self.conversation_history))
         logger.info("Pipeline Orchestrator started.")
 
     async def handle_audio_chunk(self, audio_chunk: bytes):
+        get_metrics().record_frames(received=1)
+        # 16 kHz 16-bit mono: 32000 bytes per second of audio.
+        self._stt_audio_seconds += len(audio_chunk) / 32000.0
+        await self._warn_voice_unavailable()
         try:
             speech_prob = self.vad.process_chunk(audio_chunk)
             self.vad.turn_detector.process(speech_prob)
@@ -432,7 +541,15 @@ class PipelineOrchestrator:
                 self.accumulated_transcript = text
             if self.state == "LISTENING":
                 self.turn_id = self.session.begin_turn()
-                allowed, quota_warning = await quota_manager.check_turn(self.session.user_id)
+                self._turn_started_at = time.monotonic()
+                llm_configured = getattr(getattr(self, "llm", None), "is_configured", True)
+                if llm_configured:
+                    allowed, quota_warning = await quota_manager.check_turn(self._quota_identity())
+                    if allowed:
+                        self._quota_counted_turn = self.turn_id
+                else:
+                    # Canned "not configured" replies must not burn quota.
+                    allowed, quota_warning = True, ""
                 if not allowed:
                     await self._send_event(ErrorEvent(
                         session_id=self._session_id(),
@@ -461,10 +578,12 @@ class PipelineOrchestrator:
                 self.current_task = asyncio.create_task(self.generate_and_stream_response())
 
     async def generate_and_stream_response(self):
+        turn_id = self.turn_id
+        full_assistant_response = ""
+        audio_started = False
         try:
             generation_id = self.session.generation_id
             self.response_id = str(uuid4())
-            started_speaking = False
 
             retrieved_context = []
             try:
@@ -479,7 +598,7 @@ class PipelineOrchestrator:
                 retrieved_context = list(rag_result.get("context", []))
                 await self._send_event(TelemetryEvent(
                     session_id=self._session_id(),
-                    turn_id=self.turn_id,
+                    turn_id=turn_id,
                     measurements={
                         "rag_retrieval_ms": round((time.perf_counter() - retrieval_started) * 1000, 2),
                         "rag_result_count": len(rag_result.get("results", [])),
@@ -488,7 +607,7 @@ class PipelineOrchestrator:
                 if rag_result.get("citations"):
                     await self._send_event(UiCardEvent(
                         session_id=self._session_id(),
-                        turn_id=self.turn_id,
+                        turn_id=turn_id,
                         card_type="citations",
                         payload={
                             "citations": rag_result["citations"],
@@ -509,7 +628,7 @@ class PipelineOrchestrator:
                 bounded_history,
                 session_id=self._session_id(),
                 user_id=self.session.user_id,
-                turn_id=self.turn_id,
+                turn_id=turn_id,
                 generation_id=generation_id,
                 granted_scopes=(
                     self.session.granted_scopes
@@ -518,63 +637,69 @@ class PipelineOrchestrator:
                 ),
                 retrieved_context=retrieved_context,
             )
-            full_assistant_response = ""
 
             async def token_collector():
-                nonlocal full_assistant_response, started_speaking
+                nonlocal full_assistant_response
                 async for token in llm_stream:
                     if await self.memory.is_cancelled(self.session.user_id, self._session_id(), generation_id):
                         raise asyncio.CancelledError
-                    if not started_speaking:
-                        started_speaking = True
-                        self._speaking_started_at = time.monotonic()
-                        await self._set_state("SPEAKING")
-                        await self._send_state("speaking")
-                        await self._send_event(AudioStartEvent(
-                            session_id=self._session_id(),
-                            turn_id=self.turn_id,
-                            response_id=self.response_id,
-                        ))
                     full_assistant_response += token
                     await self._send_event(ResponseTextDeltaEvent(
                         session_id=self._session_id(),
-                        turn_id=self.turn_id,
+                        turn_id=turn_id,
                         response_id=self.response_id,
                         text=token,
                         is_final=False,
                     ))
                     yield token
 
-            audio_stream = self.tts.stream_audio_from_text(token_collector())
-            async for audio_chunk in audio_stream:
-                if self.state != "SPEAKING":
-                    break
-                await self._safe_send_bytes(audio_chunk)
-
-            if self.state == "SPEAKING" or (self.state == "PROCESSING" and not started_speaking):
-                if started_speaking:
-                    await self._send_event(AudioEndEvent(
-                        session_id=self._session_id(),
-                        turn_id=self.turn_id,
-                        response_id=self.response_id,
-                    ))
-                else:
-                    # No tokens were generated (empty response), but we need to transition
-                    # through SPEAKING state to satisfy the state machine (PROCESSING -> SPEAKING -> LISTENING)
+            # Speaking state / audio_start only once real audio arrives;
+            # a text-only turn stays in PROCESSING and ends as text.
+            audio_bytes = 0
+            async for audio_chunk in self.tts.stream_audio_from_text(token_collector()):
+                if not audio_chunk or not full_assistant_response.strip():
+                    # No response text yet (e.g. tool confirmation pending
+                    # or filler): never present as speaking.
+                    continue
+                if not audio_started:
+                    audio_started = True
+                    self._speaking_started_at = time.monotonic()
                     await self._set_state("SPEAKING")
                     await self._send_state("speaking")
                     await self._send_event(AudioStartEvent(
                         session_id=self._session_id(),
-                        turn_id=self.turn_id,
+                        turn_id=turn_id,
                         response_id=self.response_id,
                     ))
-                    # Immediately end since there's no audio
+                if self.state != "SPEAKING":
+                    break
+                audio_bytes += len(audio_chunk)
+                await self._safe_send_bytes(audio_chunk)
+
+            if self.state in ("SPEAKING", "PROCESSING"):
+                if audio_started:
                     await self._send_event(AudioEndEvent(
                         session_id=self._session_id(),
-                        turn_id=self.turn_id,
+                        turn_id=turn_id,
                         response_id=self.response_id,
                     ))
-                if full_assistant_response.strip():
+                if not full_assistant_response.strip() and getattr(self, "_pending_confirmations", None):
+                    # Tool confirmation is pending; the spoken summary
+                    # arrives via handle_tool_confirmation. Not an error.
+                    pass
+                elif not full_assistant_response.strip():
+                    # Empty provider response is a failure, not a turn.
+                    await self._refund_quota_if_counted(turn_id)
+                    get_metrics().turns_error.increment()
+                    await self._send_event(ErrorEvent(
+                        session_id=self._session_id(),
+                        turn_id=turn_id,
+                        response_id=self.response_id,
+                        code="PROVIDER_FAILURE",
+                        message="The assistant produced no response. Please try again.",
+                        retryable=True,
+                    ))
+                else:
                     self.conversation_history.append({"role": "assistant", "content": full_assistant_response})
                     try:
                         await self.memory.append_turn(
@@ -582,37 +707,74 @@ class PipelineOrchestrator:
                             self._session_id(),
                             role="assistant",
                             content=full_assistant_response,
-                            turn_id=self.turn_id,
+                            turn_id=turn_id,
                             metadata={"response_id": self.response_id, "generation_id": self.session.generation_id},
                         )
                     except Exception as exc:
                         logger.warning("Assistant turn could not be persisted to conversation memory: %s", exc)
+                    # Final delta is an empty terminator: the full text
+                    # was already streamed token-by-token, and repeating
+                    # it here makes naive clients render the reply twice.
                     await self._send_event(ResponseTextDeltaEvent(
                         session_id=self._session_id(),
-                        turn_id=self.turn_id,
+                        turn_id=turn_id,
                         response_id=self.response_id,
-                        text=full_assistant_response,
+                        text="",
                         is_final=True,
                     ))
+                    # Real recording so metrics/costs are not permanent zeros.
+                    metrics = get_metrics()
+                    metrics.turns_completed.increment()
+                    if self._turn_started_at:
+                        metrics.hist_total_turn.record((time.monotonic() - self._turn_started_at) * 1000)
+                    if getattr(getattr(self, "llm", None), "is_configured", True):
+                        metrics.record_provider_success(settings.LLM_PROVIDER)
+                        prompt_chars = sum(len(str(m.get("content", ""))) for m in bounded_history)
+                        get_cost_tracker().record_llm_usage(
+                            self._session_id(), settings.LLM_PROVIDER, settings.active_llm_model,
+                            max(1, prompt_chars // 4), max(1, len(full_assistant_response) // 4),
+                        )
+                    if audio_bytes:
+                        get_cost_tracker().record_tts_usage(
+                            self._session_id(), getattr(settings, "TTS_PROVIDER", "elevenlabs"),
+                            len(full_assistant_response),
+                        )
                 await self._set_state("LISTENING")
                 await self._send_state("listening")
                 self.accumulated_transcript = ""
 
         except asyncio.CancelledError:
             logger.info("Response generation task cancelled cleanly.")
+            await self._refund_quota_if_counted(turn_id)
         except Exception as exc:
             logger.error("Error in response generation pipeline: %s", exc)
-            await self._set_state("ERROR")
+            await self._refund_quota_if_counted(turn_id)
+            get_metrics().turns_error.increment()
+            code = getattr(exc, "code", "PIPELINE_FAILURE")
+            if "TIMEOUT" in str(code):
+                get_metrics().record_provider_timeout(settings.LLM_PROVIDER)
+            else:
+                get_metrics().record_provider_failure(settings.LLM_PROVIDER)
             await self._send_event(ErrorEvent(
                 session_id=self._session_id(),
-                turn_id=self.turn_id,
+                turn_id=turn_id,
                 response_id=self.response_id,
-                code="PIPELINE_FAILURE",
-                message="Pipeline processing failed.",
+                code=code,
+                message=str(exc) if getattr(exc, "code", None) else "Pipeline processing failed. Please try again.",
                 retryable=True,
             ))
-            await self._set_state("LISTENING")
-            await self._send_state("listening")
+            if full_assistant_response.strip():
+                await self._send_event(ResponseTextDeltaEvent(
+                    session_id=self._session_id(),
+                    turn_id=turn_id,
+                    response_id=self.response_id,
+                    text="",
+                    is_final=True,
+                ))
+            if self.state != "LISTENING":
+                await self._set_state("LISTENING")
+                await self._send_state("listening")
+            self.accumulated_transcript = ""
         finally:
             if (
                 getattr(self, "current_task", None) is asyncio.current_task()
@@ -621,7 +783,7 @@ class PipelineOrchestrator:
                 await self._set_state("LISTENING")
                 await self._send_state("listening")
 
-    async def interrupt(self, preserve_vad: bool = False):
+    async def interrupt(self, preserve_vad: bool = False, reason: str = "barge_in"):
         await self._set_state("INTERRUPTING")
         cancelled_generation = self.session.generation_id
         self.session.interrupt()
@@ -634,6 +796,7 @@ class PipelineOrchestrator:
             scope["voice_generation_id"] = self.session.generation_id
         if self.current_task and not self.current_task.done():
             self.current_task.cancel()
+            get_metrics().turns_cancelled.increment()
         self.tts.cancel()
         await self._set_state("LISTENING")
         self.accumulated_transcript = ""
@@ -647,7 +810,7 @@ class PipelineOrchestrator:
             session_id=self._session_id(),
             turn_id=self.turn_id,
             response_id=self.response_id,
-            reason="barge_in",
+            reason=reason,
         ))
         await self._send_state("listening")
 
@@ -667,5 +830,11 @@ class PipelineOrchestrator:
             await self.memory.set_session_state(self.session.user_id, self._session_id(), state="closed", generation_id=self.session.generation_id)
         except Exception as exc:
             logger.warning("Conversation memory close state update failed: %s", exc)
+        if getattr(self, "_stt_audio_seconds", 0) > 0:
+            get_cost_tracker().record_stt_usage(self._session_id(), "deepgram", self._stt_audio_seconds)
+            self._stt_audio_seconds = 0.0
+        if getattr(self, "_session_recorded", False):
+            self._session_recorded = False
+            get_metrics().record_session_end()
         await self.outbound.close()
         logger.info("Pipeline Orchestrator closed.")

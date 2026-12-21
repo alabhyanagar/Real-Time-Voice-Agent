@@ -56,6 +56,9 @@ class Settings(BaseSettings):
     PROVIDER_CONNECT_TIMEOUT_SECONDS: float = 5.0
     PROVIDER_READ_TIMEOUT_SECONDS: float = 20.0
     PROVIDER_MAX_RETRIES: int = 1
+    # Hard ceiling for one provider-backed turn stage (LLM stream idle gap,
+    # one TTS sentence). A turn must fail visibly instead of hanging.
+    PROVIDER_TURN_TIMEOUT_SECONDS: float = 30.0
 
     # WebSocket and audio limits. Enforcement will be added in later steps.
     ALLOWED_ORIGINS: List[str] = Field(
@@ -82,6 +85,11 @@ class Settings(BaseSettings):
     MEMORY_MAX_MESSAGE_CHARS: int = 32_000
     POSTGRES_DSN: str = "postgresql+asyncpg://voice_agent:voice_agent@localhost:5432/voice_agent"
     CHROMA_PATH: str = "data/chroma"
+    # File-backed local state (conversation memory + quota) used when Redis
+    # is not configured, so a restart does not silently forget everything.
+    LOCAL_STATE_PERSISTENCE: bool = True
+    LOCAL_STATE_DB_PATH: str = "data/voice_agent_state.sqlite3"
+    RAG_MIN_SCORE: float = 0.2
     RAG_MAX_DOCUMENT_BYTES: int = 10_000_000
     RAG_CHUNK_SIZE: int = 900
     RAG_CHUNK_OVERLAP: int = 120
@@ -196,6 +204,12 @@ class Settings(BaseSettings):
 
         if self.PROVIDER_MAX_RETRIES < 0:
             raise ValueError("PROVIDER_MAX_RETRIES cannot be negative")
+
+        if self.PROVIDER_CONNECT_TIMEOUT_SECONDS <= 0 or self.PROVIDER_READ_TIMEOUT_SECONDS <= 0 or self.PROVIDER_TURN_TIMEOUT_SECONDS <= 0:
+            raise ValueError("Provider timeouts must be positive")
+
+        if not 0.0 <= self.RAG_MIN_SCORE <= 1.0:
+            raise ValueError("RAG_MIN_SCORE must be between 0 and 1")
 
         if self.WS_MAX_MESSAGE_BYTES <= 0:
             raise ValueError("WS_MAX_MESSAGE_BYTES must be positive")

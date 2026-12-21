@@ -37,10 +37,16 @@ class VADService:
                 if cls._model_cache is None:
                     torch.set_num_threads(1)
                     model_loaded = False
-                    # Try silero_vad package first (preferred, no torch.hub dependency)
+                    # Try silero_vad package first (preferred, no torch.hub dependency).
+                    # Prefer the ONNX variant: current torch releases no longer
+                    # ship torch.jit.load, which the TorchScript variant needs.
                     try:
                         from silero_vad import load_silero_vad
-                        cls._model_cache = load_silero_vad()
+                        try:
+                            cls._model_cache = load_silero_vad(onnx=True)
+                        except TypeError:
+                            # Older silero-vad without the onnx parameter.
+                            cls._model_cache = load_silero_vad()
                         cls._utils_cache = ()
                         model_loaded = True
                         logger.info("Silero VAD loaded from silero_vad package.")
@@ -68,6 +74,11 @@ class VADService:
         except Exception as e:
             logger.error("Failed to preload Silero VAD model: %s", e)
             return False
+
+    @property
+    def available(self) -> bool:
+        """True when the real Silero model loaded (not the RMS fallback)."""
+        return self.model is not None
 
     def _load_model(self):
         """Loads the pre-trained enterprise-grade Silero VAD model via torch.hub."""

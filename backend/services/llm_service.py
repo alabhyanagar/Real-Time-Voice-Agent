@@ -16,6 +16,15 @@ from backend.tools.schemas import ToolContext, ToolResult
 logger = logging.getLogger("uvicorn.error")
 
 
+class ProviderTurnError(RuntimeError):
+    """A provider call failed or timed out; the turn must end visibly."""
+
+    def __init__(self, message: str, *, code: str = "PROVIDER_FAILURE", retryable: bool = True):
+        super().__init__(message)
+        self.code = code
+        self.retryable = retryable
+
+
 def effective_tool_groups(config=settings) -> list[str]:
     """Filter configured tool groups to only those whose runtime dependencies exist."""
     groups: list[str] = []
@@ -67,6 +76,48 @@ class LLMService:
             except Exception as exc:
                 logger.warning("Tool graph is unavailable; using tool-free graph: %s", exc)
 
+    @property
+    def is_configured(self) -> bool:
+        """True when a real LLM model is available (not the canned reply)."""
+        return self.model is not None
+
+    async def _raw_stream(self, conversation_history, *, session_id, user_id, turn_id, generation_id, granted_scopes, retrieved_context):
+        if self.tools_enabled:
+            state = make_initial_state(
+                conversation_history,
+                session_id=session_id,
+                user_id=user_id,
+                turn_id=turn_id,
+                generation_id=generation_id,
+                retrieved_context=retrieved_context,
+            )
+            async for chunk in self.graph.astream(
+                to_langchain_messages(state),
+                session_id=session_id,
+                user_id=user_id,
+                turn_id=turn_id,
+                generation_id=generation_id,
+                granted_scopes=(
+                    (granted_scopes or frozenset())
+                    | get_default_google_oauth_service().scopes_for_user(user_id)
+                    | get_default_microsoft_oauth_service().scopes_for_user(user_id)
+                ),
+            ):
+                text = self._text_content(getattr(chunk, "content", chunk))
+                if text:
+                    yield text
+        else:
+            async for text in self.graph.astream(
+                conversation_history,
+                session_id=session_id,
+                user_id=user_id,
+                turn_id=turn_id,
+                generation_id=generation_id,
+                retrieved_context=retrieved_context,
+            ):
+                if text:
+                    yield text
+
     async def stream_response(
         self,
         conversation_history: list[dict[str, str]],
@@ -78,48 +129,42 @@ class LLMService:
         granted_scopes: frozenset[str] | None = None,
         retrieved_context: list[dict] | None = None,
     ) -> AsyncGenerator[str, None]:
-        """Yield text chunks from the configured LangChain chat model."""
+        """Yield text chunks, failing visibly instead of hanging.
+
+        Each chunk must arrive within the provider read timeout; a
+        stalled or failing provider raises ProviderTurnError so the
+        pipeline can show the user an error and end the turn.
+        """
         yielded_any = False
+        idle_timeout = float(getattr(settings, "PROVIDER_TURN_TIMEOUT_SECONDS", 30.0))
         for attempt in range(2):
+            stream = self._raw_stream(
+                conversation_history,
+                session_id=session_id,
+                user_id=user_id,
+                turn_id=turn_id,
+                generation_id=generation_id,
+                granted_scopes=granted_scopes,
+                retrieved_context=retrieved_context,
+            )
+            iterator = stream.__aiter__()
             try:
-                if self.tools_enabled:
-                    state = make_initial_state(
-                        conversation_history,
-                        session_id=session_id,
-                        user_id=user_id,
-                        turn_id=turn_id,
-                        generation_id=generation_id,
-                        retrieved_context=retrieved_context,
-                    )
-                    async for chunk in self.graph.astream(
-                        to_langchain_messages(state),
-                        session_id=session_id,
-                        user_id=user_id,
-                        turn_id=turn_id,
-                        generation_id=generation_id,
-                        granted_scopes=(
-                            (granted_scopes or frozenset())
-                            | get_default_google_oauth_service().scopes_for_user(user_id)
-                            | get_default_microsoft_oauth_service().scopes_for_user(user_id)
-                        ),
-                    ):
-                        text = self._text_content(getattr(chunk, "content", chunk))
-                        if text:
-                            yielded_any = True
-                            yield text
-                else:
-                    async for text in self.graph.astream(
-                        conversation_history,
-                        session_id=session_id,
-                        user_id=user_id,
-                        turn_id=turn_id,
-                        generation_id=generation_id,
-                        retrieved_context=retrieved_context,
-                    ):
-                        if text:
-                            yielded_any = True
-                            yield text
+                while True:
+                    try:
+                        text = await asyncio.wait_for(iterator.__anext__(), timeout=idle_timeout)
+                    except StopAsyncIteration:
+                        break
+                    yielded_any = True
+                    yield text
                 return
+            except asyncio.TimeoutError as exc:
+                logger.error("LLM stream from %s timed out after %.0fs", settings.LLM_PROVIDER, idle_timeout)
+                raise ProviderTurnError(
+                    "The language model took too long to respond. Please try again.",
+                    code="PROVIDER_TIMEOUT",
+                ) from exc
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 err_lower = str(exc).lower()
                 is_rate_limit = "429" in err_lower or "rate_limit" in err_lower
@@ -129,10 +174,21 @@ class LLMService:
                     continue
                 logger.error("Error streaming response from %s: %s", settings.LLM_PROVIDER, exc)
                 if is_rate_limit:
-                    yield "I hit a temporary rate limit with the language model. Please wait two seconds and try again."
-                else:
-                    yield "I encountered an error processing your request."
-                return
+                    raise ProviderTurnError(
+                        "I hit a temporary rate limit with the language model. Please wait two seconds and try again.",
+                        code="PROVIDER_RATE_LIMITED",
+                    ) from exc
+                raise ProviderTurnError(
+                    "The language model could not be reached. Please check the provider configuration and try again.",
+                    code="PROVIDER_FAILURE",
+                ) from exc
+            finally:
+                aclose = getattr(stream, "aclose", None)
+                if aclose is not None:
+                    try:
+                        await aclose()
+                    except Exception:
+                        pass
 
     async def resolve_tool_confirmation(self, confirmation_id: str, approved: bool, *, session_id: str, user_id: str, turn_id: str, generation_id: str) -> ToolResult | None:
         """Resume or reject a pending executor confirmation for this session."""

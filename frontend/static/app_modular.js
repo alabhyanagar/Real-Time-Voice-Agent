@@ -217,8 +217,12 @@ function handleServerMessage(data) {
     if (data.type === 'ready') {
         protocol = new VoiceProtocol(data.session_id);
         protocol.ready(data);
+        // Only claim a resume when we held a prior session handle and
+        // the server adopted it; a brand-new session is not a resume.
+        const priorSessionId = state.reconnectId;
         state.saveServerSession(data.session_id);
-        send('hello', { client_name: 'web', client_version: '2.0.0', resume_token: state.reconnectId || undefined });
+        const resumeToken = priorSessionId && priorSessionId === data.session_id ? priorSessionId : undefined;
+        send('hello', { client_name: 'web', client_version: '2.0.0', resume_token: resumeToken });
         send('audio_format', { format: data.audio_format });
         while (pendingTextQueue.length > 0) {
             const queued = pendingTextQueue.shift();
@@ -232,6 +236,10 @@ function handleServerMessage(data) {
         currentResponse = null;
         currentTranscript = null;
         setVisualState('interrupted');
+        return;
+    }
+    if (data.type === 'hello_ack') {
+        if (data.resumed) setStatus('Session resumed', 'connected');
         return;
     }
     if (protocol && !protocol.accepts(data)) return;
@@ -324,7 +332,9 @@ function renderResponse(text, final) {
     clearPlaceholder();
     currentResponse ||= Object.assign(document.createElement('p'), { className: 'text-cyan-300 font-medium pl-3 border-l-2 border-cyan-500/60 py-1' });
     if (!currentResponse.parentNode) transcriptLog.appendChild(currentResponse);
-    currentResponse.dataset.text = final ? text : `${currentResponse.dataset.text || ''}${text}`;
+    // Final delta is an empty terminator when text was streamed; a
+    // non-empty final (e.g. tool confirmation) replaces the buffer.
+    currentResponse.dataset.text = final ? (text || currentResponse.dataset.text || '') : `${currentResponse.dataset.text || ''}${text}`;
     currentResponse.textContent = `Agent: ${currentResponse.dataset.text}`;
     if (final) currentResponse = null;
     scrollTranscriptToBottom();
@@ -446,7 +456,9 @@ async function loadCapabilities() {
         const cap = await resp.json();
         if (capabilitiesStrip) {
             const pills = [
-                `LLM: ${cap.llm_model || cap.llm_provider}`,
+                cap.llm_configured === false ? 'LLM: not configured' : `LLM: ${cap.llm_model || cap.llm_provider}`,
+                ...(cap.stt_configured === false ? ['Voice input: not configured'] : []),
+                ...(cap.tts_configured === false ? ['Voice output: text only'] : []),
                 `Tools: ${cap.tools_enabled ? `${cap.active_tools.length} active` : 'off'}`,
                 `Search: ${cap.web_search_mode === 'brave' ? 'Brave' : cap.web_search_mode === 'serper_google' ? 'Serper + Google' : 'DuckDuckGo'}`,
             ];
@@ -579,11 +591,21 @@ if (ragUploadBtn) {
         }
         try {
             if (ragStatus) ragStatus.textContent = 'Indexing…';
-            const text = await file.text();
+            let payload;
+            if (file.name.toLowerCase().endsWith('.pdf')) {
+                const bytes = new Uint8Array(await file.arrayBuffer());
+                let binary = '';
+                for (let i = 0; i < bytes.length; i += 0x8000) {
+                    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+                }
+                payload = { filename: file.name, content_type: 'application/pdf', content_base64: btoa(binary) };
+            } else {
+                payload = { filename: file.name, text: await file.text() };
+            }
             const resp = await fetch('/api/v1/rag/documents', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ filename: file.name, text }),
+                body: JSON.stringify(payload),
             });
             if (!resp.ok) {
                 const err = await resp.json().catch(() => ({}));
@@ -618,16 +640,22 @@ if (exportTranscriptBtn) {
 
 if (deleteDataBtn) {
     deleteDataBtn.addEventListener('click', async () => {
+        const sessionId = state.reconnectId;
+        if (sessionId) {
+            try {
+                const resp = await fetch(`/api/v1/memory/${encodeURIComponent(sessionId)}/forget`, { method: 'POST' });
+                if (!resp.ok) throw new Error(`Server returned ${resp.status}`);
+            } catch (err) {
+                // Do not claim the conversation was cleared when it was not.
+                showError(`Could not clear conversation history: ${err.message}`);
+                return;
+            }
+        }
         if (transcriptLog) {
             transcriptLog.innerHTML = '<p class="text-slate-500 italic">Conversation cleared.</p>';
         }
         if (citationLog) citationLog.innerHTML = '';
         if (toolLog) toolLog.innerHTML = '<p class="text-slate-500 italic">No tools invoked yet.</p>';
-        try {
-            await fetch('/api/v1/memory/forget', { method: 'POST' });
-        } catch (_) {
-            // Ignore if memory endpoint differs
-        }
     });
 }
 

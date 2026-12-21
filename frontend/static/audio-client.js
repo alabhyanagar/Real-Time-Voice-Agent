@@ -28,8 +28,9 @@ export class AudioClient {
             await this.context.resume();
         }
         if (!this.playback && window.VoicePlaybackQueue) {
-            // VoicePlaybackQueue will handle resampling if needed
-            this.playback = new window.VoicePlaybackQueue(this.context, this.context.sampleRate);
+            // Server sends 16 kHz PCM; pass that rate so the queue resamples
+            // to the context rate instead of playing ~3x too fast at 48 kHz.
+            this.playback = new window.VoicePlaybackQueue(this.context, 16000);
         }
     }
 

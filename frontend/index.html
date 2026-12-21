@@ -6,7 +6,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Real-Time Multimodal Voice Agent</title>
     <!-- Tailwind CSS CDN -->
-    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="/static/fallback.css">
+    <script src="https://cdn.tailwindcss.com/3.4.17" integrity="sha384-igm5BeiBt36UU4gqwWS7imYmelpTsZlQ45FZf+XBn9MuJbn4nQr7yx1yFydocC/K" crossorigin="anonymous"></script>
     <style>
         [hidden] { display: none !important; }
     </style>
@@ -126,7 +127,7 @@
                     <span id="rag-status" class="text-[11px] text-slate-500">Ready</span>
                 </div>
                 <div class="flex items-center gap-2">
-                    <input id="rag-file-input" type="file" accept=".txt,.md,.json,.csv"
+                    <input id="rag-file-input" type="file" accept=".txt,.md,.json,.csv,.pdf"
                         class="text-xs text-slate-400 file:mr-2 file:py-1 file:px-2.5 file:rounded-lg file:border-0 file:text-xs file:font-medium file:bg-slate-800 file:text-cyan-300 hover:file:bg-slate-700 flex-1 min-w-0" />
                     <button id="rag-upload-btn" type="button"
                         class="text-xs px-3 py-1.5 rounded-lg bg-cyan-700 hover:bg-cyan-600 text-slate-100 font-medium transition shrink-0">Upload</button>
