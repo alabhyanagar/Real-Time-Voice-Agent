@@ -129,7 +129,9 @@ class RAGRetriever:
         self.store = store or RAGStore()
         self.rewriter = rewriter or QueryRewriter()
 
-    async def retrieve(self, query: str, *, user_id: str, tenant_id: str, conversation: list[dict[str, str]] | None = None, top_k: int = 5) -> dict[str, object]:
+    async def retrieve(self, query: str, *, user_id: str, tenant_id: str, conversation: list[dict[str, str]] | None = None, top_k: int | None = None) -> dict[str, object]:
+        if top_k is None:
+            top_k = int(getattr(settings, "RAG_TOP_K", 3) or 3)
         rewritten = await self.rewriter.rewrite(query, conversation)
         results = await self.store.query(user_id=user_id, tenant_id=tenant_id, query=rewritten, top_k=top_k)
         # Relevance threshold: hashed-embedding scores for unrelated
@@ -137,6 +139,17 @@ class RAGRetriever:
         # Below-threshold chunks must not be cited or fed to the model.
         min_score = float(getattr(settings, "RAG_MIN_SCORE", 0.2))
         results = [r for r in results if float(r.get("score", 0.0)) >= min_score]
+        # Deterministic order + dedupe identical chunks so repeated asks
+        # see the same evidence (consistency) and context stays small.
+        results.sort(key=lambda r: float(r.get("score", 0.0)), reverse=True)
+        seen_text: set[str] = set()
+        deduped = []
+        for result in results:
+            key = " ".join(str(result.get("text", "")).lower().split())[:300]
+            if key and key not in seen_text:
+                seen_text.add(key)
+                deduped.append(result)
+        results = deduped[: max(1, int(getattr(settings, "RAG_TOP_K", 3) or 3))]
         context, citations = build_cited_context(results)
         return {"query": query, "rewritten_query": rewritten, "results": results, "context": context, "citations": citations}
 

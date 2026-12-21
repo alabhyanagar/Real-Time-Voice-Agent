@@ -1,6 +1,8 @@
 """Streaming LLM service backed by LangChain and a LangGraph boundary."""
 import asyncio
 import logging
+import math
+import re
 from collections.abc import AsyncGenerator
 from backend.core.config import settings
 from backend.agent.graph import VoiceAgentGraph
@@ -50,6 +52,23 @@ def effective_tool_groups(config=settings) -> list[str]:
             continue
         groups.append(normalized)
     return groups
+
+
+def parse_retry_after_seconds(error_text: str, default: float = 2.0) -> float:
+    """Extract provider retry-after hint (e.g. Groq 'try again in 23.5s')."""
+    text = str(error_text or "")
+    match = re.search(r"try again in\s*([0-9]+(?:\.[0-9]+)?)\s*(ms|s|sec|seconds|m|min|minutes)?", text, re.I)
+    if not match:
+        match = re.search(r"retry[-_ ]?after[^0-9]*([0-9]+(?:\.[0-9]+)?)", text, re.I)
+    if not match:
+        return default
+    value = float(match.group(1))
+    unit = (match.group(2) or "s").lower() if match.lastindex and match.lastindex >= 2 else "s"
+    if unit == "ms":
+        value /= 1000.0
+    elif unit.startswith("m"):
+        value *= 60.0
+    return max(0.5, min(value, 35.0))
 
 
 class LLMService:
@@ -174,15 +193,30 @@ class LLMService:
             except Exception as exc:
                 err_lower = str(exc).lower()
                 is_rate_limit = "429" in err_lower or "rate_limit" in err_lower
+                is_bad_tool_json = (
+                    "failed to parse tool call" in err_lower
+                    or "parse tool call arguments" in err_lower
+                    or "tool call arguments as json" in err_lower
+                )
                 if attempt == 0 and not yielded_any and is_rate_limit:
-                    logger.warning("LLM stream hit rate limit; retrying once after 1.8s.")
-                    await asyncio.sleep(1.8)
+                    wait = parse_retry_after_seconds(str(exc))
+                    logger.warning("LLM stream hit rate limit; retrying once after %.1fs.", wait)
+                    await asyncio.sleep(wait)
+                    continue
+                if attempt == 0 and not yielded_any and is_bad_tool_json:
+                    logger.warning("LLM emitted malformed tool-call JSON; retrying turn once.")
                     continue
                 logger.error("Error streaming response from %s: %s", settings.LLM_PROVIDER, exc)
                 if is_rate_limit:
+                    wait = math.ceil(parse_retry_after_seconds(str(exc)))
                     raise ProviderTurnError(
-                        "I hit a temporary rate limit with the language model. Please wait two seconds and try again.",
+                        f"I hit a temporary rate limit with the language model. Please wait about {wait} seconds and try again.",
                         code="PROVIDER_RATE_LIMITED",
+                    ) from exc
+                if is_bad_tool_json:
+                    raise ProviderTurnError(
+                        "The language model produced an invalid tool request. Please try again.",
+                        code="PROVIDER_FAILURE",
                     ) from exc
                 raise ProviderTurnError(
                     "The language model could not be reached. Please check the provider configuration and try again.",

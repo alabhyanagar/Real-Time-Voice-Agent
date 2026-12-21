@@ -23,7 +23,7 @@ from backend.protocol.messages import (
     TelemetryEvent,
     UiCardEvent,
 )
-from backend.services.llm_service import LLMService
+from backend.services.llm_service import LLMService, parse_retry_after_seconds
 from backend.core.config import settings
 from backend.core.quota_manager import quota_manager
 from backend.integrations.google_oauth import get_default_google_oauth_service
@@ -40,6 +40,11 @@ from backend.observability.metrics import get_metrics
 from backend.observability.cost_tracking import get_cost_tracker
 
 logger = logging.getLogger("uvicorn.error")
+
+
+async def _wait_event_clear(event: asyncio.Event):
+    while event.is_set():
+        await asyncio.sleep(0.05)
 
 
 class PipelineOrchestrator:
@@ -85,6 +90,9 @@ class PipelineOrchestrator:
         self._stt_reconnect_at = 0.0
         self._stt_reconnect_task = None
         self._closed = False
+        self._progress_spoken_turn: Optional[str] = None
+        self._progress_speaking = asyncio.Event()
+        self._response_audio_turn: Optional[str] = None
 
     async def _safe_send_json(self, data: dict):
         try:
@@ -305,8 +313,9 @@ class PipelineOrchestrator:
                 break
             except Exception as exc:
                 if attempt == 0 and ("429" in str(exc) or "rate_limit" in str(exc).lower()):
-                    logger.warning("Confirmation summary hit rate limit; retrying once after 1.5s.")
-                    await asyncio.sleep(1.5)
+                    wait = parse_retry_after_seconds(str(exc), default=1.5)
+                    logger.warning("Confirmation summary hit rate limit; retrying once after %.1fs.", wait)
+                    await asyncio.sleep(wait)
                     continue
                 logger.error("Confirmation resolution failed: %s", exc)
                 fallback = (
@@ -353,6 +362,7 @@ class PipelineOrchestrator:
                     continue
                 if not audio_started:
                     audio_started = True
+                    self._response_audio_turn = turn_id
                     self._speaking_started_at = time.monotonic()
                     await self._set_state("SPEAKING")
                     await self._send_state("speaking")
@@ -657,16 +667,65 @@ class PipelineOrchestrator:
                     logger.warning("User turn could not be persisted to conversation memory: %s", exc)
                 self.current_task = asyncio.create_task(self.generate_and_stream_response())
 
-    async def _progress_updates(self, turn_id: str):
-        """Tell the user a slow tool/LLM turn is still alive."""
+    async def _speak_progress(self, turn_id: str):
+        """Speak one progress line; never overlap the final reply audio."""
+        if getattr(self, "_progress_spoken_turn", None) == turn_id:
+            return
+        if self.state != "PROCESSING" or self.turn_id != turn_id:
+            return
+        if getattr(self, "_response_audio_turn", None) == turn_id:
+            return
+        self._progress_spoken_turn = turn_id
+        speaking = getattr(self, "_progress_speaking", None)
+        if speaking is None:
+            speaking = self._progress_speaking = asyncio.Event()
+        speaking.set()
+        progress_id = str(uuid4())
+        audio_started = False
         try:
+            async def _text_iter():
+                yield "Still working on that."
+
+            async for chunk in self.tts.stream_audio_from_text(_text_iter()):
+                if not chunk:
+                    continue
+                # Manual Stop Speaking / new turn cancels via task cancel;
+                # also stop if state moved on.
+                if self.turn_id != turn_id or self.state not in ("PROCESSING", "SPEAKING"):
+                    break
+                if not audio_started:
+                    audio_started = True
+                    await self._send_event(AudioStartEvent(
+                        session_id=self._session_id(), turn_id=turn_id,
+                        response_id=progress_id,
+                    ))
+                await self._safe_send_bytes(chunk)
+            if audio_started:
+                await self._send_event(AudioEndEvent(
+                    session_id=self._session_id(), turn_id=turn_id,
+                    response_id=progress_id,
+                ))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Progress speech failed (panel update already sent): %s", exc)
+        finally:
+            speaking.clear()
+
+    async def _progress_updates(self, turn_id: str, *, first_delay: float = 8.0, interval: float = 12.0):
+        """Panel progress every interval; speak the first one aloud."""
+        try:
+            await asyncio.sleep(first_delay)
             while True:
-                await asyncio.sleep(12)
                 await self._send_event(ToolStatusEvent(
                     session_id=self._session_id(), turn_id=turn_id,
                     tool_name="assistant", status="running",
                     detail="Still working on that…",
                 ))
+                # Speak only the first progress update; later ones stay
+                # in the panel so speech is not nagging/overlapping.
+                await self._speak_progress(turn_id)
+                await asyncio.sleep(interval)
         except asyncio.CancelledError:
             pass
 
@@ -687,7 +746,8 @@ class PipelineOrchestrator:
                     query,
                     user_id=self.session.user_id,
                     tenant_id=self.session.tenant_id,
-                    conversation=self.conversation_history,
+                    conversation=self.conversation_history[-4:],
+                    top_k=int(getattr(settings, "RAG_TOP_K", 3) or 3),
                 )
                 retrieved_context = list(rag_result.get("context", []))
                 await self._send_event(TelemetryEvent(
@@ -717,6 +777,12 @@ class PipelineOrchestrator:
                     bounded_history = [bounded_history[0], *bounded_history[-3:]]
                 else:
                     bounded_history = bounded_history[-4:]
+            # Cap each message so one long tool/email turn cannot blow the
+            # provider tokens-per-minute budget on every following turn.
+            bounded_history = [
+                {**msg, "content": str(msg.get("content", ""))[:1200]}
+                for msg in bounded_history
+            ]
 
             llm_stream = self.llm.stream_response(
                 bounded_history,
@@ -735,6 +801,16 @@ class PipelineOrchestrator:
             async def token_collector():
                 nonlocal full_assistant_response
                 async for token in llm_stream:
+                    speaking = getattr(self, "_progress_speaking", None)
+                    if speaking is not None and speaking.is_set() and not full_assistant_response:
+                        # Let the spoken progress line finish first so
+                        # progress and final reply audio never overlap.
+                        try:
+                            await asyncio.wait_for(
+                                _wait_event_clear(speaking), timeout=10.0
+                            )
+                        except asyncio.TimeoutError:
+                            pass
                     if await self.memory.is_cancelled(self.session.user_id, self._session_id(), generation_id):
                         raise asyncio.CancelledError
                     full_assistant_response += token

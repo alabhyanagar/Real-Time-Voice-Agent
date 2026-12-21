@@ -103,7 +103,9 @@ class Settings(BaseSettings):
     RAG_MAX_DOCUMENT_BYTES: int = 10_000_000
     RAG_CHUNK_SIZE: int = 900
     RAG_CHUNK_OVERLAP: int = 120
-    RAG_TOP_K: int = 5
+    RAG_TOP_K: int = 3
+    RAG_CONTEXT_MAX_CHARS: int = 2400
+    USER_TIMEZONE: str = "Asia/Kolkata"
 
     # Authentication and policy configuration. Enforcement is intentionally
     # deferred to the gateway-hardening step.
@@ -114,9 +116,13 @@ class Settings(BaseSettings):
     JWT_EXPIRE_SECONDS: int = 3600
     REQUIRE_EXTERNAL_SERVICES: bool = False
     QUOTA_ENABLED: bool = True
-    QUOTA_MAX_TURNS_PER_DAY: int = 50
-    QUOTA_MAX_VOICE_MINUTES_PER_DAY: float = 20.0
-    QUOTA_MAX_SEARCHES_PER_DAY: int = 15
+    # Local/dev default is unlimited (0). Hosted deployments set a cap,
+    # e.g. QUOTA_DAILY_TURNS=50. QUOTA_DAILY_TURNS takes precedence over
+    # the legacy QUOTA_MAX_TURNS_PER_DAY name.
+    QUOTA_DAILY_TURNS: Optional[int] = None
+    QUOTA_MAX_TURNS_PER_DAY: int = 0
+    QUOTA_MAX_VOICE_MINUTES_PER_DAY: float = 0.0
+    QUOTA_MAX_SEARCHES_PER_DAY: int = 0
     TOOL_EXECUTION_TIMEOUT_SECONDS: float = 15.0
     MAX_TOOL_CALLS_PER_TURN: int = 4
     TOOLS_ENABLED: bool = False
@@ -218,6 +224,10 @@ class Settings(BaseSettings):
         if self.PROVIDER_CONNECT_TIMEOUT_SECONDS <= 0 or self.PROVIDER_READ_TIMEOUT_SECONDS <= 0 or self.PROVIDER_TURN_TIMEOUT_SECONDS <= 0:
             raise ValueError("Provider timeouts must be positive")
 
+        if (self.QUOTA_DAILY_TURNS is not None and self.QUOTA_DAILY_TURNS < 0) or self.QUOTA_MAX_TURNS_PER_DAY < 0 or self.QUOTA_MAX_VOICE_MINUTES_PER_DAY < 0 or self.QUOTA_MAX_SEARCHES_PER_DAY < 0:
+            raise ValueError("Quota limits cannot be negative; use 0 for unlimited")
+        if self.RAG_CONTEXT_MAX_CHARS <= 0:
+            raise ValueError("RAG_CONTEXT_MAX_CHARS must be positive")
         if not 0.0 <= self.RAG_MIN_SCORE <= 1.0:
             raise ValueError("RAG_MIN_SCORE must be between 0 and 1")
 

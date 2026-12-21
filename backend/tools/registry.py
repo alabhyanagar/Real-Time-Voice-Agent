@@ -107,6 +107,8 @@ class ToolRegistry:
         "google_gmail_send",
         "google_calendar_list",
         "google_calendar_create",
+        "google_calendar_update",
+        "google_calendar_cancel",
         "google_contacts_search",
         "sms_send",
         "call_place",

@@ -7,7 +7,10 @@ from difflib import SequenceMatcher
 import json
 from pathlib import Path
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import hashlib
+import time
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -39,11 +42,41 @@ class GoogleWorkspaceService:
     def __init__(self, client: httpx.Client | None = None, *, access_token: str | None = None, granted_scopes: set[str] | frozenset[str] = frozenset()):
         self.client = client
         execution_context = current_tool_context.get()
+        self._user_id = execution_context.user_id if execution_context is not None else None
+        self._oauth = get_default_google_oauth_service() if self._user_id else None
         stored = None
-        if access_token is None and execution_context is not None:
-            stored = get_default_google_oauth_service().tokens.get(execution_context.user_id)
-        self.access_token = access_token if access_token is not None else (stored or {}).get("access_token") or settings.GOOGLE_ACCESS_TOKEN
-        self.granted_scopes = frozenset(granted_scopes or (stored or {}).get("scopes", []))
+        if access_token is None and self._user_id and self._oauth is not None:
+            try:
+                stored = self._oauth.tokens.get(self._user_id)
+            except Exception:
+                stored = None
+        self._stored_token = stored or {}
+        fallback_token = getattr(settings, "GOOGLE_ACCESS_TOKEN", "")
+        self.access_token = access_token or self._stored_token.get("access_token") or fallback_token
+        self.granted_scopes = frozenset(granted_scopes or self._stored_token.get("scopes", []))
+        self._self_email: str | None = None
+        issued = self._stored_token.get("issued_at")
+        expires = self._stored_token.get("expires_in")
+        if self._stored_token.get("refresh_token") and isinstance(issued, (int, float)) and isinstance(expires, (int, float)):
+            if time.time() >= float(issued) + float(expires) - 60:
+                self._refresh_access_token()
+
+    def _refresh_access_token(self) -> bool:
+        """Refresh via stored refresh token once; return True on success."""
+        if not self._user_id or self._oauth is None:
+            return False
+        try:
+            self._oauth.refresh(self._user_id)
+            stored = self._oauth.tokens.get(self._user_id) or {}
+        except Exception:
+            return False
+        if not stored.get("access_token"):
+            return False
+        self._stored_token = stored
+        self.access_token = stored["access_token"]
+        if stored.get("scopes"):
+            self.granted_scopes = frozenset(stored["scopes"])
+        return True
 
     def _require(self, scope: str) -> None:
         if not self.access_token:
@@ -51,12 +84,14 @@ class GoogleWorkspaceService:
         if scope not in self.granted_scopes:
             raise GoogleToolError(f"OAuth scope is not granted: {scope}")
 
-    def _request(self, method: str, path: str, *, scope: str, params: dict | None = None, json_body: dict | None = None) -> dict:
+    def _request(self, method: str, path: str, *, scope: str, params: dict | None = None, json_body: dict | None = None, _retried: bool = False, base_url: str | None = None) -> dict:
         self._require(scope)
         client = self.client or httpx.Client(timeout=settings.GOOGLE_TIMEOUT_SECONDS)
         close = self.client is None
         try:
-            response = client.request(method, f"{settings.GOOGLE_API_BASE_URL.rstrip('/')}{path}", headers={"Authorization": f"Bearer {self.access_token}", "Accept": "application/json"}, params=params, json=json_body)
+            response = client.request(method, f"{(base_url or settings.GOOGLE_API_BASE_URL).rstrip('/')}{path}", headers={"Authorization": f"Bearer {self.access_token}", "Accept": "application/json"}, params=params, json=json_body)
+            if response.status_code == 401 and not _retried and self._refresh_access_token():
+                return self._request(method, path, scope=scope, params=params, json_body=json_body, _retried=True, base_url=base_url)
             if response.status_code in {401, 403}:
                 raise GoogleToolError(f"Google OAuth authorization was rejected ({response.status_code}). Please reconnect Google in the UI.")
             if response.status_code >= 400:
@@ -74,15 +109,68 @@ class GoogleWorkspaceService:
             if close:
                 client.close()
 
+    @staticmethod
+    def _extract_email(value: str) -> str | None:
+        match = re.search(r"[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+", value or "")
+        return match.group(0).strip(".,;") if match else None
+
+    def _self_email_address(self) -> str:
+        """Resolve signed-in user's email: Gmail profile -> People -> primary calendar."""
+        if self._self_email:
+            return self._self_email
+        candidates: list[tuple[str, str, str | None]] = []
+        if GMAIL_READ_SCOPE in self.granted_scopes:
+            candidates.append(("/gmail/v1/users/me/profile", GMAIL_READ_SCOPE, None))
+        if CONTACTS_READ_SCOPE in self.granted_scopes:
+            candidates.append(("/v1/people/me?personFields=emailAddresses,names", CONTACTS_READ_SCOPE, "https://people.googleapis.com"))
+        if CALENDAR_READ_SCOPE in self.granted_scopes or CALENDAR_EVENTS_SCOPE in self.granted_scopes:
+            scope = CALENDAR_READ_SCOPE if CALENDAR_READ_SCOPE in self.granted_scopes else CALENDAR_EVENTS_SCOPE
+            candidates.append(("/calendar/v3/calendars/primary", scope, None))
+        for path, scope, base in candidates:
+            try:
+                payload = self._request("GET", path, scope=scope, base_url=base)
+            except Exception:
+                continue
+            email = payload.get("emailAddress") or payload.get("id") or ""
+            if not email:
+                addrs = payload.get("emailAddresses") or []
+                email = (addrs[0].get("value") if addrs and isinstance(addrs[0], dict) else "") or ""
+            found = self._extract_email(str(email))
+            if found:
+                self._self_email = found
+                return found
+        raise GoogleToolError("Could not resolve your own email address from the connected Google account. Please reconnect Google.")
+
+    def _resolve_recipient(self, value: str) -> str:
+        text = (value or "").strip()
+        if text.lower() in {"me", "myself", "self", "my email", "my email address", "i", "mine"}:
+            return self._self_email_address()
+        found = self._extract_email(text)
+        if found:
+            return found
+        raise GoogleToolError(f"Recipient must be a valid email address or 'myself', got: {text[:80]}")
+
     def gmail_search(self, *, query: str, max_results: int = 10, page_token: str | None = None) -> str:
         query = query.strip()
         if not query or len(query) > 500:
             raise GoogleToolError("Gmail query must contain 1-500 characters")
         if max_results <= 0 or max_results > settings.GOOGLE_MAX_RESULTS:
             raise GoogleToolError(f"max_results must be between 1 and {settings.GOOGLE_MAX_RESULTS}")
-        payload = self._request("GET", "/gmail/v1/users/me/messages", scope=GMAIL_READ_SCOPE, params={"q": query, "maxResults": max_results, **({"pageToken": page_token} if page_token else {})})
-        items = [{"id": str(item.get("id")), "thread_id": str(item.get("threadId"))} for item in payload.get("messages", [])[:max_results] if item.get("id")]
-        return json.dumps({"query": query, "items": items, "next_page_token": payload.get("nextPageToken"), "retrieved_at": datetime.now(timezone.utc).isoformat()}, separators=(",", ":"))
+        variants = [query]
+        unquoted = query.replace('"', " ").strip()
+        camel_split = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", unquoted)
+        spaced = re.sub(r"\s+", " ", camel_split).strip()
+        for variant in (spaced, " ".join(spaced.split()[:6])):
+            if variant and variant not in variants:
+                variants.append(variant)
+        attempted: list[str] = []
+        for variant in variants:
+            attempted.append(variant)
+            payload = self._request("GET", "/gmail/v1/users/me/messages", scope=GMAIL_READ_SCOPE, params={"q": variant, "maxResults": max_results, **({"pageToken": page_token} if page_token else {})})
+            items = [{"id": str(item.get("id")), "thread_id": str(item.get("threadId"))} for item in payload.get("messages", [])[:max_results] if item.get("id")]
+            if items or page_token:
+                return json.dumps({"query": query, "matched_query": variant, "attempted_queries": attempted, "items": items, "next_page_token": payload.get("nextPageToken"), "retrieved_at": datetime.now(timezone.utc).isoformat()}, separators=(",", ":"))
+        return json.dumps({"query": query, "matched_query": None, "attempted_queries": attempted, "items": [], "next_page_token": None, "retrieved_at": datetime.now(timezone.utc).isoformat()}, separators=(",", ":"))
 
     def gmail_read(self, *, message_id: str, include_body: bool = False) -> str:
         if not message_id or len(message_id) > 200 or "/" in message_id:
@@ -109,9 +197,9 @@ class GoogleWorkspaceService:
         return json.dumps({"message_id": message_id, "subject": headers.get("subject"), "from": headers.get("from"), "summary": "Thread summary requires a configured summarization model; metadata and body were retrieved.", "retrieved_at": result.get("retrieved_at")}, separators=(",", ":"))
 
     def calendar_list(self, *, time_min: str, time_max: str | None = None, calendar_id: str = "primary", max_results: int = 10, page_token: str | None = None) -> str:
-        self._validate_time(time_min)
+        time_min = self._normalize_time(time_min)
         if time_max:
-            self._validate_time(time_max)
+            time_max = self._normalize_time(time_max)
         if max_results <= 0 or max_results > settings.GOOGLE_MAX_RESULTS:
             raise GoogleToolError(f"max_results must be between 1 and {settings.GOOGLE_MAX_RESULTS}")
         calendar_id = quote(calendar_id, safe="@._-")
@@ -132,14 +220,16 @@ class GoogleWorkspaceService:
         return json.dumps({"time_min": time_min, "time_max": time_max, "calendars": payload.get("calendars", {}), "retrieved_at": datetime.now(timezone.utc).isoformat()}, separators=(",", ":"))
 
     def gmail_draft(self, *, to: str, subject: str, body: str, cc: str | None = None, bcc: str | None = None) -> str:
-        raw = self._mime_message(to=to, subject=subject, body=body, cc=cc, bcc=bcc)
+        resolved_to = self._resolve_recipient(to)
+        raw = self._mime_message(to=resolved_to, subject=subject, body=body, cc=self._resolve_recipient(cc) if cc else None, bcc=self._resolve_recipient(bcc) if bcc else None)
         payload = self._request("POST", "/gmail/v1/users/me/drafts", scope=GMAIL_COMPOSE_SCOPE, json_body={"message": {"raw": raw}})
         return json.dumps({"draft": payload, "created_at": datetime.now(timezone.utc).isoformat()}, separators=(",", ":"))
 
     def gmail_send(self, *, to: str, subject: str, body: str, cc: str | None = None, bcc: str | None = None) -> str:
-        raw = self._mime_message(to=to, subject=subject, body=body, cc=cc, bcc=bcc)
+        resolved_to = self._resolve_recipient(to)
+        raw = self._mime_message(to=resolved_to, subject=subject, body=body, cc=self._resolve_recipient(cc) if cc else None, bcc=self._resolve_recipient(bcc) if bcc else None)
         payload = self._request("POST", "/gmail/v1/users/me/messages/send", scope=GMAIL_SEND_SCOPE, json_body={"raw": raw})
-        return json.dumps({"message": payload, "sent_at": datetime.now(timezone.utc).isoformat()}, separators=(",", ":"))
+        return json.dumps({"message": payload, "to": resolved_to, "sent_at": datetime.now(timezone.utc).isoformat()}, separators=(",", ":"))
 
     def calendar_create(
         self,
@@ -152,32 +242,61 @@ class GoogleWorkspaceService:
         attendees: list[str] | None = None,
         add_google_meet: bool = True,
     ) -> str:
-        self._validate_time(start)
-        self._validate_time(end)
-        body = {"summary": self._bounded(summary, 300), "start": {"dateTime": start}, "end": {"dateTime": end}}
+        start_dt = self._parse_time(start)
+        end_dt = self._parse_time(end)
+        if end_dt <= start_dt:
+            raise GoogleToolError("Event end must be after start")
+        tz_name = self._user_timezone_name()
+        clean_summary = self._bounded(summary, 300)
+        clean_attendees = self._clean_attendees(attendees or [])
+        # Idempotency: deterministic event ID from the event identity, so a
+        # retried/duplicated create returns the existing event instead of
+        # creating a second copy. Google event IDs allow [a-v0-9]; hex fits.
+        identity = "|".join([calendar_id, clean_summary.strip().lower(), start_dt.isoformat(), end_dt.isoformat()])
+        event_id = "va" + hashlib.sha256(identity.encode()).hexdigest()[:40]
+        body = {
+            "id": event_id,
+            "summary": clean_summary,
+            "start": {"dateTime": start_dt.isoformat(), "timeZone": tz_name},
+            "end": {"dateTime": end_dt.isoformat(), "timeZone": tz_name},
+        }
         if description:
             body["description"] = self._bounded(description, 4000)
-        body["attendees"] = [{"email": email} for email in self._emails(attendees or [])]
+        if clean_attendees:
+            body["attendees"] = [{"email": email} for email in clean_attendees]
         params = {}
         if add_google_meet:
             body["conferenceData"] = {
                 "createRequest": {
-                    "requestId": str(uuid4()),
+                    "requestId": event_id,
                     "conferenceSolutionKey": {"type": "hangoutsMeet"},
                 }
             }
             params["conferenceDataVersion"] = 1
-        payload = self._request(
-            "POST",
-            f"/calendar/v3/calendars/{quote(calendar_id, safe='@._-')}/events",
-            scope=CALENDAR_EVENTS_SCOPE,
-            params=params or None,
-            json_body=body,
-        )
+        try:
+            payload = self._request(
+                "POST",
+                f"/calendar/v3/calendars/{quote(calendar_id, safe='@._-')}/events",
+                scope=CALENDAR_EVENTS_SCOPE,
+                params=params or None,
+                json_body=body,
+            )
+            duplicate = False
+        except GoogleToolError as exc:
+            if "409" not in str(exc):
+                raise
+            payload = self._request(
+                "GET",
+                f"/calendar/v3/calendars/{quote(calendar_id, safe='@._-')}/events/{quote(event_id, safe='')}",
+                scope=CALENDAR_EVENTS_SCOPE,
+            )
+            duplicate = True
         return json.dumps(
             {
                 "event": payload,
                 "meet_link": payload.get("hangoutLink"),
+                "duplicate_prevented": duplicate,
+                "timezone": tz_name,
                 "created_at": datetime.now(timezone.utc).isoformat(),
             },
             separators=(",", ":"),
@@ -226,6 +345,12 @@ class GoogleWorkspaceService:
             if key and key not in seen:
                 seen.add(key)
                 contacts.append({"name": name, "email": email, "phone": phone, "source": source})
+
+    def _authed_get(self, client, url: str, *, params: dict):
+        resp = client.get(url, headers={"Authorization": f"Bearer {self.access_token}", "Accept": "application/json"}, params=params)
+        if resp.status_code == 401 and self._refresh_access_token():
+            resp = client.get(url, headers={"Authorization": f"Bearer {self.access_token}", "Accept": "application/json"}, params=params)
+        return resp
 
     def contacts_search(self, *, query: str = "", max_results: int = 20) -> str:
         """Search or list contacts across local workspace contacts.json, Google People API, and Gmail history."""
@@ -283,10 +408,7 @@ class GoogleWorkspaceService:
             close = self.client is None
             try:
                 if list_all:
-                    resp = client.get(
-                        "https://people.googleapis.com/v1/people/me/connections",
-                        headers={"Authorization": f"Bearer {self.access_token}", "Accept": "application/json"},
-                        params={"pageSize": max_results, "personFields": "names,emailAddresses,phoneNumbers"},
+                    resp = self._authed_get(client, "https://people.googleapis.com/v1/people/me/connections", params={"pageSize": max_results, "personFields": "names,emailAddresses,phoneNumbers"},
                     )
                     if resp.status_code == 200:
                         self._append_people_entries(resp.json().get("connections", []), contacts, seen, "google_contacts")
@@ -297,10 +419,7 @@ class GoogleWorkspaceService:
                     ):
                         if len(contacts) >= max_results:
                             break
-                        resp = client.get(
-                            endpoint,
-                            headers={"Authorization": f"Bearer {self.access_token}", "Accept": "application/json"},
-                            params={"query": raw_query, "pageSize": min(max_results, 10), "readMask": "names,emailAddresses,phoneNumbers"},
+                        resp = self._authed_get(client, endpoint, params={"query": raw_query, "pageSize": min(max_results, 10), "readMask": "names,emailAddresses,phoneNumbers"},
                         )
                         if resp.status_code == 200:
                             source = "google_contacts" if "people:searchContacts" in endpoint else "google_other_contacts"
@@ -348,19 +467,35 @@ class GoogleWorkspaceService:
     def calendar_update(self, *, event_id: str, summary: str | None = None, start: str | None = None, end: str | None = None, calendar_id: str = "primary") -> str:
         if not event_id or "/" in event_id:
             raise GoogleToolError("Invalid Calendar event ID")
-        body = {}
+        tz_name = self._user_timezone_name()
+        body: dict = {}
         if summary is not None:
             body["summary"] = self._bounded(summary, 300)
-        if start:
-            self._validate_time(start)
-            body["start"] = {"dateTime": start}
-        if end:
-            self._validate_time(end)
-            body["end"] = {"dateTime": end}
+        start_dt = self._parse_time(start) if start else None
+        end_dt = self._parse_time(end) if end else None
+        if (start_dt is None) != (end_dt is None):
+            # Preserve original duration when only one bound moves.
+            existing = self._request(
+                "GET",
+                f"/calendar/v3/calendars/{quote(calendar_id, safe='@._-')}/events/{quote(event_id, safe='')}",
+                scope=CALENDAR_EVENTS_SCOPE,
+            )
+            old_start = self._parse_time(str((existing.get("start") or {}).get("dateTime", "")))
+            old_end = self._parse_time(str((existing.get("end") or {}).get("dateTime", "")))
+            duration = old_end - old_start
+            if start_dt is not None:
+                end_dt = start_dt + duration
+            else:
+                start_dt = end_dt - duration
+        if start_dt is not None and end_dt is not None:
+            if end_dt <= start_dt:
+                raise GoogleToolError("Event end must be after start")
+            body["start"] = {"dateTime": start_dt.isoformat(), "timeZone": tz_name}
+            body["end"] = {"dateTime": end_dt.isoformat(), "timeZone": tz_name}
         if not body:
             raise GoogleToolError("At least one event field must be updated")
         payload = self._request("PATCH", f"/calendar/v3/calendars/{quote(calendar_id, safe='@._-')}/events/{quote(event_id, safe='')}", scope=CALENDAR_EVENTS_SCOPE, json_body=body)
-        return json.dumps({"event": payload, "updated_at": datetime.now(timezone.utc).isoformat()}, separators=(",", ":"))
+        return json.dumps({"event": payload, "timezone": tz_name, "updated_at": datetime.now(timezone.utc).isoformat()}, separators=(",", ":"))
 
     def calendar_cancel(self, *, event_id: str, calendar_id: str = "primary") -> str:
         if not event_id or "/" in event_id:
@@ -369,10 +504,10 @@ class GoogleWorkspaceService:
         return json.dumps({"event_id": event_id, "cancelled": True, "cancelled_at": datetime.now(timezone.utc).isoformat()}, separators=(",", ":"))
 
     def calendar_draft(self, *, summary: str, start: str, end: str, calendar_id: str = "primary", description: str | None = None, attendees: list[str] | None = None) -> str:
-        self._validate_time(start)
-        self._validate_time(end)
+        start = self._normalize_time(start)
+        end = self._normalize_time(end)
         self._bounded(summary, 300)
-        clean_attendees = self._emails(attendees or [])
+        clean_attendees = self._clean_attendees(attendees or [])
         return json.dumps({"draft": {"calendar_id": calendar_id, "summary": summary, "start": start, "end": end, "description": description, "attendees": clean_attendees}, "requires_confirmation": True}, separators=(",", ":"))
 
     def drive_search(self, *, query: str, max_results: int = 10) -> str:
@@ -415,11 +550,68 @@ class GoogleWorkspaceService:
             raise GoogleToolError(f"Text must contain 1-{limit} characters")
         return value
 
-    @staticmethod
-    def _emails(values: list[str]) -> list[str]:
-        if len(values) > 50 or any(not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", value) for value in values):
+    @classmethod
+    def _emails(cls, values: list[str]) -> list[str]:
+        """Extract valid emails from raw values; raise only if none are usable."""
+        if len(values) > 50:
             raise GoogleToolError("Attendees must contain valid email addresses")
-        return values
+        found: list[str] = []
+        for value in values:
+            email = cls._extract_email(str(value or ""))
+            if email and email.lower() not in {item.lower() for item in found}:
+                found.append(email)
+        if values and not found:
+            raise GoogleToolError("Attendees must contain valid email addresses")
+        return found
+
+    def _clean_attendees(self, values: list[str]) -> list[str]:
+        """Resolve attendee entries: emails, 'Name <email>', or myself/me; skip blanks/names."""
+        cleaned: list[str] = []
+        for value in values or []:
+            text = str(value or "").strip()
+            if not text:
+                continue
+            if text.lower() in {"me", "myself", "self", "my email"}:
+                try:
+                    text = self._self_email_address()
+                except GoogleToolError:
+                    continue
+            email = self._extract_email(text)
+            # A bare name cannot be invited; skip it rather than failing the
+            # whole event (the model often passes names it heard).
+            if email and email.lower() not in {item.lower() for item in cleaned}:
+                cleaned.append(email)
+        return cleaned[:50]
+
+    @staticmethod
+    def _user_timezone_name() -> str:
+        name = str(getattr(settings, "USER_TIMEZONE", "Asia/Kolkata") or "Asia/Kolkata")
+        try:
+            ZoneInfo(name)
+            return name
+        except (ZoneInfoNotFoundError, ValueError):
+            return "Asia/Kolkata"
+
+    @classmethod
+    def _parse_time(cls, value: str) -> datetime:
+        """Parse ISO-8601; naive values are the user's local time, not UTC."""
+        text = str(value or "").strip()
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00").replace("z", "+00:00"))
+        except ValueError as exc:
+            raise GoogleToolError("Time values must be ISO-8601 timestamps") from exc
+        zone = ZoneInfo(cls._user_timezone_name())
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=zone)
+        return parsed.astimezone(zone)
+
+    @classmethod
+    def _normalize_time(cls, value: str) -> str:
+        return cls._parse_time(value).isoformat()
+
+    @classmethod
+    def _validate_time(cls, value: str) -> None:
+        cls._parse_time(value)
 
     @classmethod
     def _mime_message(cls, *, to: str, subject: str, body: str, cc: str | None, bcc: str | None) -> str:
@@ -434,14 +626,6 @@ class GoogleWorkspaceService:
         if bcc:
             lines.insert(1, f"Bcc: {bcc}")
         return base64.urlsafe_b64encode(("\r\n".join(lines) + "\r\n\r\n" + clean_body).encode()).decode().rstrip("=")
-
-    @staticmethod
-    def _validate_time(value: str) -> None:
-        try:
-            datetime.fromisoformat(value.replace("Z", "+00:00"))
-        except ValueError as exc:
-            raise GoogleToolError("Time values must be ISO-8601 timestamps") from exc
-
 
 @tool
 def google_gmail_search(query: str, max_results: int = 10, page_token: str | None = None) -> str:
@@ -487,7 +671,7 @@ def google_gmail_draft(to: str, subject: str, body: str, cc: str | None = None, 
 
 @tool
 def google_gmail_send(to: str, subject: str, body: str, cc: str | None = None, bcc: str | None = None) -> str:
-    """Send a Gmail message; always confirmation-gated by the executor."""
+    """Send Gmail. to may be an email, a name resolved via contacts first, or 'myself' for the signed-in user. Confirmation-gated."""
     return GoogleWorkspaceService(granted_scopes={GMAIL_SEND_SCOPE}).gmail_send(to=to, subject=subject, body=body, cc=cc, bcc=bcc)
 
 
@@ -501,7 +685,7 @@ def google_calendar_create(
     attendees: list[str] | None = None,
     add_google_meet: bool = True,
 ) -> str:
-    """Create a Google Calendar event (with an automatic Google Meet video link by default); always confirmation-gated."""
+    """Create a Calendar event with Google Meet. start/end: local ISO-8601 with offset (e.g. 2026-12-22T10:00:00+05:30); never convert local time to UTC. Confirmation-gated; duplicate creates are deduplicated."""
     return GoogleWorkspaceService(granted_scopes={CALENDAR_EVENTS_SCOPE}).calendar_create(
         summary=summary,
         start=start,
@@ -521,13 +705,13 @@ def google_contacts_search(query: str = "", max_results: int = 20) -> str:
 
 @tool
 def google_calendar_update(event_id: str, summary: str | None = None, start: str | None = None, end: str | None = None, calendar_id: str = "primary") -> str:
-    """Update a Calendar event; always confirmation-gated by the executor."""
+    """Reschedule/update a Calendar event by ID (list first to get ID). Local ISO-8601 with offset. Confirmation-gated."""
     return GoogleWorkspaceService(granted_scopes={CALENDAR_EVENTS_SCOPE}).calendar_update(event_id=event_id, summary=summary, start=start, end=end, calendar_id=calendar_id)
 
 
 @tool
 def google_calendar_cancel(event_id: str, calendar_id: str = "primary") -> str:
-    """Cancel a Calendar event; always confirmation-gated by the executor."""
+    """Delete/cancel a Calendar event by ID (list first to get ID). Confirmation-gated."""
     return GoogleWorkspaceService(granted_scopes={CALENDAR_EVENTS_SCOPE}).calendar_cancel(event_id=event_id, calendar_id=calendar_id)
 
 
