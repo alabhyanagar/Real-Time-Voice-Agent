@@ -38,6 +38,7 @@ let currentTranscript = null;
 let currentResponse = null;
 let pendingTextQueue = [];
 let toolCallCounter = 0;
+let micDesired = false;
 const uploadedDocs = [];
 
 toggleButton?.addEventListener('click', () => (state.connected ? disconnect(true) : connect({ withMic: true })));
@@ -105,6 +106,7 @@ async function populateDevices() {
 }
 
 async function connect({ withMic = true } = {}) {
+    micDesired = withMic;
     if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
         return;
     }
@@ -180,11 +182,12 @@ function scheduleReconnect() {
     setStatus(`Reconnecting in ${Math.ceil(delay / 1000)}s…`, 'connecting');
     reconnectTimer = setTimeout(() => {
         reconnectTimer = null;
-        connect({ withMic: false });
+        connect({ withMic: micDesired });
     }, delay);
 }
 
 function disconnect(intentional = false) {
+    if (intentional) micDesired = false;
     state.intentionalStop = intentional;
     if (reconnectTimer) {
         clearTimeout(reconnectTimer);

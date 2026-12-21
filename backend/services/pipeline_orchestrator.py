@@ -78,6 +78,13 @@ class PipelineOrchestrator:
         self._turn_started_at: float = 0.0
         self._stt_audio_seconds: float = 0.0
         self._session_recorded = False
+        self._audio_frames_received = 0
+        self._audio_frames_forwarded = 0
+        self._audio_max_rms = 0.0
+        self._audio_max_vad = 0.0
+        self._stt_reconnect_at = 0.0
+        self._stt_reconnect_task = None
+        self._closed = False
 
     async def _safe_send_json(self, data: dict):
         try:
@@ -504,6 +511,27 @@ class PipelineOrchestrator:
         get_metrics().record_frames(received=1)
         # 16 kHz 16-bit mono: 32000 bytes per second of audio.
         self._stt_audio_seconds += len(audio_chunk) / 32000.0
+        self._audio_frames_received = getattr(self, "_audio_frames_received", 0) + 1
+        try:
+            samples = memoryview(audio_chunk).cast("h")
+            if len(samples):
+                rms = (sum(int(v) * int(v) for v in samples) / len(samples)) ** 0.5 / 32768.0
+                self._audio_max_rms = max(getattr(self, "_audio_max_rms", 0.0), rms)
+        except Exception:
+            pass
+        # A Deepgram connection that died mid-session must not silently
+        # swallow speech forever: reconnect (throttled) while listening.
+        if (
+            not getattr(self, "_closed", False)
+            and self.state == "LISTENING"
+            and getattr(self.stt, "is_configured", False)
+            and not self.stt.is_connected
+            and time.monotonic() - getattr(self, "_stt_reconnect_at", 0.0) > 5.0
+            and (getattr(self, "_stt_reconnect_task", None) is None or self._stt_reconnect_task.done())
+        ):
+            self._stt_reconnect_at = time.monotonic()
+            logger.warning("Deepgram STT disconnected while listening; reconnecting.")
+            self._stt_reconnect_task = asyncio.create_task(self.stt.connect())
         await self._warn_voice_unavailable()
         # Recover from a stuck non-listening state with no live response
         # task; otherwise audio would never reach STT again and the
@@ -541,11 +569,27 @@ class PipelineOrchestrator:
             logger.info("Barge-in detected; interrupting agent speech.")
             await self.interrupt(preserve_vad=True)
 
+        self._audio_max_vad = max(getattr(self, "_audio_max_vad", 0.0), float(speech_prob or 0.0))
         if self.state in ("LISTENING", "USER_SPEAKING") and self.stt.is_connected:
             if not getattr(self, "_audio_forwarded_logged", False):
                 self._audio_forwarded_logged = True
                 logger.info("Forwarding microphone audio to Deepgram STT.")
+            self._audio_frames_forwarded = getattr(self, "_audio_frames_forwarded", 0) + 1
             await self.stt.send_audio(audio_chunk)
+        if self._audio_frames_received % 250 == 0:
+            # Every ~5 s of mic audio: distinguishes silence/wrong device
+            # (rms~0) from Deepgram not transcribing real speech.
+            logger.info(
+                "Audio stats: received=%d forwarded=%d max_rms=%.4f max_vad=%.3f state=%s stt_connected=%s",
+                self._audio_frames_received,
+                getattr(self, "_audio_frames_forwarded", 0),
+                getattr(self, "_audio_max_rms", 0.0),
+                getattr(self, "_audio_max_vad", 0.0),
+                self.state,
+                self.stt.is_connected,
+            )
+            self._audio_max_rms = 0.0
+            self._audio_max_vad = 0.0
 
     async def handle_transcript(self, text: str, is_final: bool):
         if is_final and text.strip():
@@ -562,6 +606,8 @@ class PipelineOrchestrator:
             if self.state in ("PROCESSING", "INTERRUPTING", "ERROR"):
                 await self.interrupt(preserve_vad=True)
                 self.accumulated_transcript = text
+            if self.state == "SPEAKING":
+                logger.info("Final transcript ignored while agent is speaking (manual Stop Speaking required): %r", text.strip()[:120])
             if self.state == "LISTENING":
                 self.turn_id = self.session.begin_turn()
                 self._turn_started_at = time.monotonic()
@@ -838,6 +884,7 @@ class PipelineOrchestrator:
         await self._send_state("listening")
 
     async def close(self):
+        self._closed = True
         if self.current_task and not self.current_task.done():
             self.current_task.cancel()
         await self._stop_tool_filler()

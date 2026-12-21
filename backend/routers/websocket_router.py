@@ -203,11 +203,16 @@ async def audio_websocket_endpoint(websocket: WebSocket):
             if message.get("type") == "websocket.disconnect":
                 break
 
-            if not await rate_limiter.allow_message_async(rate_limit_id):
+            # Audio frames are exempt from the control-message rate limit:
+            # the browser sends metadata+binary every 20 ms (200 msg/s),
+            # which alone exhausts a 12,000/min limit in ~60 s and killed
+            # live voice sessions. Frame size is bounded separately below.
+            _is_audio_meta = "text" in message and '"audio_frame"' in str(message.get("text", ""))[:64]
+            if "bytes" not in message and not _is_audio_meta and not await rate_limiter.allow_message_async(rate_limit_id):
                 await _send_error(websocket, session_id, "RATE_LIMITED", "WebSocket message rate exceeded", retryable=True)
                 await websocket.close(code=status.WS_1013_TRY_AGAIN_LATER)
                 break
-            
+
             if "bytes" in message:
                 audio_chunk = message["bytes"]
                 if not isinstance(audio_chunk, bytes):

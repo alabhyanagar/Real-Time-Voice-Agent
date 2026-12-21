@@ -67,7 +67,10 @@ class STTService:
         future = asyncio.run_coroutine_threadsafe(
             self.on_transcript_callback(text, is_final), loop
         )
-        future.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+        def _log_failure(f):
+            if not f.cancelled() and f.exception() is not None:
+                logger.error("Transcript handling failed: %s", f.exception())
+        future.add_done_callback(_log_failure)
 
     def reset_turn(self) -> None:
         self._current_transcript = ""
@@ -139,20 +142,20 @@ class STTService:
                         transcript = _get_attr(result, "transcript")
 
                         if event == "StartOfTurn":
-                            logger.debug(f"--- StartOfTurn (Turn {turn_index}) ---")
+                            logger.info("Deepgram StartOfTurn (turn %s)", turn_index)
                             self._current_transcript = ""
 
                         if transcript:
                             self._current_transcript = transcript
                             is_final = (event == "EndOfTurn")
-                            logger.debug(f"STT Transcript [Final: {is_final}, Event: {event}]: {transcript}")
+                            logger.info("Deepgram transcript event=%s final=%s: %r", event, is_final, transcript[:120])
                             
                             loop = self._loop
                             if loop and loop.is_running() and not loop.is_closed():
                                 self._submit_callback(transcript, is_final)
 
                         if event == "EndOfTurn":
-                            logger.debug(f"--- EndOfTurn (Turn {turn_index}, Confidence: {eot_confidence}) ---")
+                            logger.info("Deepgram EndOfTurn (turn %s, confidence %s)", turn_index, eot_confidence)
                             # If transcript was not in this message but accumulated earlier
                             if not transcript and self._current_transcript:
                                 loop = self._loop
