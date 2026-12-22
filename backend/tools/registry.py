@@ -18,6 +18,7 @@ from .google_tools import (
     GMAIL_COMPOSE_SCOPE,
     GMAIL_READ_SCOPE,
     GMAIL_SEND_SCOPE,
+    google_account_profile,
     google_calendar_cancel,
     google_calendar_create,
     google_calendar_draft,
@@ -110,6 +111,7 @@ class ToolRegistry:
         "google_calendar_update",
         "google_calendar_cancel",
         "google_contacts_search",
+        "google_account_profile",
         "sms_send",
         "call_place",
     })
@@ -144,6 +146,7 @@ class ToolRegistry:
             ToolDefinition(google_gmail_read, required_scopes=(GMAIL_READ_SCOPE,), timeout_seconds=15.0, rate_limit=30, group="google"),
             ToolDefinition(google_gmail_summarize, required_scopes=(GMAIL_READ_SCOPE,), timeout_seconds=15.0, rate_limit=20, group="google"),
             ToolDefinition(google_calendar_list, required_scopes=(CALENDAR_READ_SCOPE,), timeout_seconds=15.0, rate_limit=30, group="google"),
+            ToolDefinition(google_account_profile, timeout_seconds=15.0, rate_limit=30, group="google"),
             ToolDefinition(google_contacts_search, timeout_seconds=15.0, rate_limit=30, group="google"),
             ToolDefinition(google_calendar_freebusy, required_scopes=(CALENDAR_FREEBUSY_SCOPE,), timeout_seconds=15.0, rate_limit=30, group="google"),
             ToolDefinition(google_calendar_draft, risk_level="medium", requires_confirmation=True, required_scopes=(CALENDAR_EVENTS_SCOPE,), timeout_seconds=10.0, rate_limit=20, group="google"),

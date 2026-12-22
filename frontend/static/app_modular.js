@@ -637,6 +637,7 @@ if (googleConnectBtn) {
             'https://www.googleapis.com/auth/calendar.events',
             'https://www.googleapis.com/auth/gmail.send',
             'https://www.googleapis.com/auth/contacts.readonly',
+            'https://www.googleapis.com/auth/contacts.other.readonly',
         ].join(' ');
         const popup = window.open(`/api/v1/oauth/google/start?scopes=${encodeURIComponent(scopes)}&redirect=true`, '_blank', 'width=520,height=680');
         if (popup) {

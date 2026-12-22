@@ -36,6 +36,7 @@ DRIVE_METADATA_SCOPE = "https://www.googleapis.com/auth/drive.metadata.readonly"
 DRIVE_READ_SCOPE = "https://www.googleapis.com/auth/drive.readonly"
 DRIVE_FILE_SCOPE = "https://www.googleapis.com/auth/drive.file"
 CONTACTS_READ_SCOPE = "https://www.googleapis.com/auth/contacts.readonly"
+CONTACTS_OTHER_READ_SCOPE = "https://www.googleapis.com/auth/contacts.other.readonly"
 
 
 class GoogleWorkspaceService:
@@ -53,7 +54,11 @@ class GoogleWorkspaceService:
         self._stored_token = stored or {}
         fallback_token = getattr(settings, "GOOGLE_ACCESS_TOKEN", "")
         self.access_token = access_token or self._stored_token.get("access_token") or fallback_token
-        self.granted_scopes = frozenset(granted_scopes or self._stored_token.get("scopes", []))
+        stored_scopes = frozenset(self._stored_token.get("scopes", []) or [])
+        # A stored OAuth grant is authoritative; the wrapper-declared scope
+        # only stands in for env-token setups with no stored grant. Using the
+        # declared scope alone hid read/contacts scopes from self-email lookup.
+        self.granted_scopes = stored_scopes or frozenset(granted_scopes)
         self._self_email: str | None = None
         issued = self._stored_token.get("issued_at")
         expires = self._stored_token.get("expires_in")
@@ -78,11 +83,16 @@ class GoogleWorkspaceService:
             self.granted_scopes = frozenset(stored["scopes"])
         return True
 
+    NOT_CONNECTED = "Google account not connected. Please reconnect Google in the UI."
+
     def _require(self, scope: str) -> None:
         if not self.access_token:
-            raise GoogleToolError("Google OAuth access token is not configured")
+            raise GoogleToolError(self.NOT_CONNECTED)
         if scope not in self.granted_scopes:
-            raise GoogleToolError(f"OAuth scope is not granted: {scope}")
+            raise GoogleToolError(
+                f"Google account is connected without the needed permission (scope {scope}). "
+                "Please reconnect Google in the UI."
+            )
 
     def _request(self, method: str, path: str, *, scope: str, params: dict | None = None, json_body: dict | None = None, _retried: bool = False, base_url: str | None = None) -> dict:
         self._require(scope)
@@ -139,7 +149,21 @@ class GoogleWorkspaceService:
             if found:
                 self._self_email = found
                 return found
-        raise GoogleToolError("Could not resolve your own email address from the connected Google account. Please reconnect Google.")
+        if not self.access_token:
+            raise GoogleToolError(self.NOT_CONNECTED)
+        raise GoogleToolError(
+            "Could not resolve your own email address from the connected Google account. "
+            "Please reconnect Google in the UI."
+        )
+
+    def account_profile(self) -> str:
+        """Return the connected Google account's email, or an honest not-connected error."""
+        if not self.access_token:
+            raise GoogleToolError(self.NOT_CONNECTED)
+        return json.dumps(
+            {"connected": True, "email": self._self_email_address()},
+            separators=(",", ":"),
+        )
 
     def _resolve_recipient(self, value: str) -> str:
         text = (value or "").strip()
@@ -150,10 +174,10 @@ class GoogleWorkspaceService:
             return found
         raise GoogleToolError(f"Recipient must be a valid email address or 'myself', got: {text[:80]}")
 
-    def gmail_search(self, *, query: str, max_results: int = 10, page_token: str | None = None) -> str:
-        query = query.strip()
-        if not query or len(query) > 500:
-            raise GoogleToolError("Gmail query must contain 1-500 characters")
+    def gmail_search(self, *, query: str = "", max_results: int = 10, page_token: str | None = None) -> str:
+        # An empty query (the model asking "check my email") lists recent
+        # mail instead of surfacing a raw validation error.
+        query = (query or "").strip()[:500]
         if max_results <= 0 or max_results > settings.GOOGLE_MAX_RESULTS:
             raise GoogleToolError(f"max_results must be between 1 and {settings.GOOGLE_MAX_RESULTS}")
         variants = [query]
@@ -166,10 +190,11 @@ class GoogleWorkspaceService:
         attempted: list[str] = []
         for variant in variants:
             attempted.append(variant)
-            payload = self._request("GET", "/gmail/v1/users/me/messages", scope=GMAIL_READ_SCOPE, params={"q": variant, "maxResults": max_results, **({"pageToken": page_token} if page_token else {})})
+            params = {"maxResults": max_results, **({"q": variant} if variant else {}), **({"pageToken": page_token} if page_token else {})}
+            payload = self._request("GET", "/gmail/v1/users/me/messages", scope=GMAIL_READ_SCOPE, params=params)
             items = [{"id": str(item.get("id")), "thread_id": str(item.get("threadId"))} for item in payload.get("messages", [])[:max_results] if item.get("id")]
             if items or page_token:
-                return json.dumps({"query": query, "matched_query": variant, "attempted_queries": attempted, "items": items, "next_page_token": payload.get("nextPageToken"), "retrieved_at": datetime.now(timezone.utc).isoformat()}, separators=(",", ":"))
+                return json.dumps({"query": query, **({"note": "No search query given; showing most recent emails."} if not query else {}), "matched_query": variant, "attempted_queries": attempted, "items": items, "next_page_token": payload.get("nextPageToken"), "retrieved_at": datetime.now(timezone.utc).isoformat()}, separators=(",", ":"))
         return json.dumps({"query": query, "matched_query": None, "attempted_queries": attempted, "items": [], "next_page_token": None, "retrieved_at": datetime.now(timezone.utc).isoformat()}, separators=(",", ":"))
 
     def gmail_read(self, *, message_id: str, include_body: bool = False) -> str:
@@ -352,6 +377,16 @@ class GoogleWorkspaceService:
             resp = client.get(url, headers={"Authorization": f"Bearer {self.access_token}", "Accept": "application/json"}, params=params)
         return resp
 
+    def _people_error(self, resp) -> str:
+        try:
+            detail = str(resp.json())
+        except Exception:
+            detail = resp.text or ""
+        if "SERVICE_DISABLED" in detail or "has not been used" in detail or "is disabled" in detail:
+            return ("Google Contacts (People API) is not enabled for this Google Cloud project, "
+                    "so contacts cannot be read. Enable the People API, then reconnect Google in the UI.")
+        return self.NOT_CONNECTED
+
     def contacts_search(self, *, query: str = "", max_results: int = 20) -> str:
         """Search or list contacts across local workspace contacts.json, Google People API, and Gmail history."""
         raw_query = (query or "").strip()
@@ -403,7 +438,10 @@ class GoogleWorkspaceService:
                 })
 
         # 2. Google People API (connections list or My Contacts + Other Contacts search)
-        if self.access_token and CONTACTS_READ_SCOPE in self.granted_scopes:
+        google_connected = bool(self.access_token and CONTACTS_READ_SCOPE in self.granted_scopes)
+        google_error: str | None = None
+        google_total: int | None = None
+        if google_connected:
             client = self.client or httpx.Client(timeout=settings.GOOGLE_TIMEOUT_SECONDS)
             close = self.client is None
             try:
@@ -411,7 +449,24 @@ class GoogleWorkspaceService:
                     resp = self._authed_get(client, "https://people.googleapis.com/v1/people/me/connections", params={"pageSize": max_results, "personFields": "names,emailAddresses,phoneNumbers"},
                     )
                     if resp.status_code == 200:
-                        self._append_people_entries(resp.json().get("connections", []), contacts, seen, "google_contacts")
+                        body = resp.json()
+                        google_total = body.get("totalPeople") or body.get("totalItems")
+                        self._append_people_entries(body.get("connections", []), contacts, seen, "google_contacts")
+                        # Saved connections are often empty while real contacts
+                        # live in Other Contacts; merge both before counting.
+                        other = None
+                        if CONTACTS_OTHER_READ_SCOPE in self.granted_scopes:
+                            other = self._authed_get(client, "https://people.googleapis.com/v1/otherContacts", params={"pageSize": max_results, "readMask": "names,emailAddresses,phoneNumbers"})
+                        if other is not None and other.status_code == 200:
+                            obody = other.json()
+                            self._append_people_entries(obody.get("otherContacts", []), contacts, seen, "google_other_contacts")
+                            other_total = obody.get("totalSize")
+                            if isinstance(other_total, int):
+                                google_total = (google_total or 0) + other_total
+                    elif resp.status_code in {401, 403}:
+                        google_error = self._people_error(resp)
+                    else:
+                        google_error = f"Google Contacts request failed ({resp.status_code})."
                 else:
                     for endpoint in (
                         "https://people.googleapis.com/v1/people:searchContacts",
@@ -424,8 +479,10 @@ class GoogleWorkspaceService:
                         if resp.status_code == 200:
                             source = "google_contacts" if "people:searchContacts" in endpoint else "google_other_contacts"
                             self._append_people_entries(resp.json().get("results", []), contacts, seen, source)
+                        elif resp.status_code in {401, 403}:
+                            google_error = self._people_error(resp)
             except Exception:
-                pass
+                google_error = google_error or "Google Contacts request failed."
             finally:
                 if close:
                     client.close()
@@ -450,14 +507,35 @@ class GoogleWorkspaceService:
                                 if key not in seen:
                                     seen.add(key)
                                     contacts.append({"name": hdr, "email": hdr, "phone": "", "source": "gmail_history"})
+            except GoogleToolError as exc:
+                google_error = google_error or str(exc)
             except Exception:
                 pass
 
         limited = contacts[:max_results]
+        if not limited:
+            # Never report "no contacts" when Google simply is not connected
+            # or the request failed: that reads as an empty address book.
+            if not google_connected:
+                raise GoogleToolError(self.NOT_CONNECTED)
+            if google_error:
+                raise GoogleToolError(google_error)
+        note = None
+        if not google_connected:
+            note = "Google account not connected; showing local contacts only. Reconnect Google in the UI for Google contacts."
+        elif CONTACTS_OTHER_READ_SCOPE not in self.granted_scopes:
+            note = ("Other Contacts are not included because that Google permission was not granted; "
+                    "reconnect Google in the UI to include them. Do not claim the account has no contacts.")
+        elif not limited:
+            note = "Google account is connected, but no matching contacts were found."
         return json.dumps(
             {
                 "query": raw_query,
                 "total_count": len(limited),
+                "google_total_count": google_total,
+                "count_capped": bool(google_total and google_total > len(limited)),
+                "google_connected": google_connected,
+                **({"note": note} if note else {}),
                 "contacts": limited,
                 "retrieved_at": datetime.now(timezone.utc).isoformat(),
             },
@@ -628,8 +706,14 @@ class GoogleWorkspaceService:
         return base64.urlsafe_b64encode(("\r\n".join(lines) + "\r\n\r\n" + clean_body).encode()).decode().rstrip("=")
 
 @tool
-def google_gmail_search(query: str, max_results: int = 10, page_token: str | None = None) -> str:
-    """Search Gmail messages with the user's read-only OAuth grant."""
+def google_account_profile() -> str:
+    """Get the connected Google account's email address. Use for 'what is my email/Gmail address'; errors honestly if Google is not connected."""
+    return GoogleWorkspaceService(granted_scopes={GMAIL_READ_SCOPE}).account_profile()
+
+
+@tool
+def google_gmail_search(query: str = "", max_results: int = 10, page_token: str | None = None) -> str:
+    """Search Gmail messages; empty query lists the most recent emails."""
     return GoogleWorkspaceService(granted_scopes={GMAIL_READ_SCOPE}).gmail_search(query=query, max_results=max_results, page_token=page_token)
 
 

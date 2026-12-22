@@ -158,6 +158,7 @@ class WorkspaceService:
             "query": query,
             "items": results,
             "truncated": truncated,
+            **({"note": "No matches. The workspace folder may be empty; sample files normally live in demo_workspace (restore with: git checkout -- demo_workspace)."} if not results else {}),
         }, separators=(",", ":"))
 
     def read_file(
@@ -242,6 +243,7 @@ class WorkspaceService:
             "recursive": recursive,
             "items": entries,
             "truncated": truncated,
+            **({"note": "Workspace folder is empty. Sample files normally live in demo_workspace (restore with: git checkout -- demo_workspace) or add files there."} if not entries else {}),
         }, separators=(",", ":"))
 
     def _resolve_write_target(self, workspace_root: str, relative_path: str, *, include_hidden: bool, must_exist: bool = False) -> tuple[str, Path, Path]:

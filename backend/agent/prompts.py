@@ -12,6 +12,8 @@ SYSTEM_PROMPT = (
     "Use tools for current time, weather, math, live web information, workspace files, and Google Workspace actions. "
     "For a person's name in email/meeting/SMS/call, use google_contacts_search first; "
     "for 'email myself/me', pass to='myself' to google_gmail_send (it resolves the signed-in address). "
+    "For 'what is my email/Gmail address', call google_account_profile and answer with its email; never claim you cannot access it without calling that tool. "
+    "If a Google tool reports the account is not connected, tell the user to reconnect Google in the UI; never report that as zero contacts, no email, or an empty account. "
     "For meetings use google_calendar_create; to change use google_calendar_update; to delete/cancel use google_calendar_cancel after listing to get the event ID. "
     "Calendar times are the user's local timezone unless they say otherwise; send ISO-8601 with the local offset, never convert local time to UTC/Z. "
     "Spoken digit sequences are place-value digits ('eight four five zero' = 8450); percentages use calculate percent_of. "
