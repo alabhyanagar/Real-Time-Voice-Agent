@@ -42,6 +42,22 @@ from backend.observability.cost_tracking import get_cost_tracker
 logger = logging.getLogger("uvicorn.error")
 
 
+def bounded_history(history: list[dict], *, max_messages: int = 8, max_chars: int = 800) -> list[dict]:
+    """Last few exchanges, char-capped for provider token budgets.
+
+    Keep enough turns that the model can see its own earlier statements
+    (a 4-message window made it deny things it had just said), while the
+    per-message cap keeps one long tool/email turn from blowing the
+    tokens-per-minute budget on every following turn.
+    """
+    messages = list(history or [])
+    if messages and messages[0].get("role") == "system":
+        messages = [messages[0], *messages[-(max_messages - 1):]] if len(messages) > max_messages else messages
+    elif len(messages) > max_messages:
+        messages = messages[-max_messages:]
+    return [{**msg, "content": str(msg.get("content", ""))[:max_chars]} for msg in messages]
+
+
 async def _wait_event_clear(event: asyncio.Event):
     while event.is_set():
         await asyncio.sleep(0.05)
@@ -771,21 +787,10 @@ class PipelineOrchestrator:
             except Exception as exc:
                 logger.warning("RAG retrieval failed; continuing without documents: %s", exc)
 
-            bounded_history = self.conversation_history
-            if len(bounded_history) > 4:
-                if bounded_history[0].get("role") == "system":
-                    bounded_history = [bounded_history[0], *bounded_history[-3:]]
-                else:
-                    bounded_history = bounded_history[-4:]
-            # Cap each message so one long tool/email turn cannot blow the
-            # provider tokens-per-minute budget on every following turn.
-            bounded_history = [
-                {**msg, "content": str(msg.get("content", ""))[:1200]}
-                for msg in bounded_history
-            ]
+            history_for_llm = bounded_history(self.conversation_history)
 
             llm_stream = self.llm.stream_response(
-                bounded_history,
+                history_for_llm,
                 session_id=self._session_id(),
                 user_id=self.session.user_id,
                 turn_id=turn_id,
@@ -899,7 +904,7 @@ class PipelineOrchestrator:
                         metrics.hist_total_turn.record((time.monotonic() - self._turn_started_at) * 1000)
                     if getattr(getattr(self, "llm", None), "is_configured", True):
                         metrics.record_provider_success(settings.LLM_PROVIDER)
-                        prompt_chars = sum(len(str(m.get("content", ""))) for m in bounded_history)
+                        prompt_chars = sum(len(str(m.get("content", ""))) for m in history_for_llm)
                         get_cost_tracker().record_llm_usage(
                             self._session_id(), settings.LLM_PROVIDER, settings.active_llm_model,
                             max(1, prompt_chars // 4), max(1, len(full_assistant_response) // 4),

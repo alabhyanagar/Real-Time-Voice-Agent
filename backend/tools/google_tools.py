@@ -355,7 +355,31 @@ class GoogleWorkspaceService:
         return best
 
     @staticmethod
-    def _append_people_entries(entries: list[dict], contacts: list[dict], seen: set[str], source: str) -> None:
+    def _merge_contact(contacts: list[dict], index: dict[str, int], contact: dict) -> None:
+        """Add a contact, merging duplicates by email/phone/name.
+
+        The same person can appear as a saved connection (with name+phone)
+        and as an Other Contact (email only). Keep one record and fill any
+        missing name/phone from the richer duplicate instead of dropping it.
+        """
+        key = (contact.get("email") or contact.get("phone") or contact.get("name") or "").strip().lower()
+        if not key:
+            return
+        if key in index:
+            existing = contacts[index[key]]
+            for field in ("name", "email", "phone"):
+                if not existing.get(field) and contact.get(field):
+                    existing[field] = contact[field]
+            if existing.get("source") == "google_other_contacts" and contact.get("source") == "google_contacts":
+                existing["source"] = "google_contacts"
+            existing["name_saved"] = bool(existing.get("name"))
+            return
+        contact["name_saved"] = bool(contact.get("name"))
+        index[key] = len(contacts)
+        contacts.append(contact)
+
+    @classmethod
+    def _append_people_entries(cls, entries: list[dict], contacts: list[dict], index: dict[str, int], source: str) -> None:
         for entry in entries:
             person = entry.get("person", entry) if isinstance(entry, dict) else {}
             if not isinstance(person, dict):
@@ -363,13 +387,16 @@ class GoogleWorkspaceService:
             names = person.get("names") or []
             emails = person.get("emailAddresses") or []
             phones = person.get("phoneNumbers") or []
-            name = names[0].get("displayName", "") if names else ""
+            # Only a real displayName counts as a name. Never derive one
+            # from the email local part; empty name means "no name saved".
+            name = str(names[0].get("displayName", "")).strip() if names else ""
             email = emails[0].get("value", "") if emails else ""
-            phone = phones[0].get("value", "") if phones else ""
-            key = (email or phone or name).lower()
-            if key and key not in seen:
-                seen.add(key)
-                contacts.append({"name": name, "email": email, "phone": phone, "source": source})
+            phone = ""
+            for item in phones:
+                phone = str(item.get("value", "")).strip()
+                if phone:
+                    break
+            cls._merge_contact(contacts, index, {"name": name, "email": email, "phone": phone, "source": source})
 
     def _authed_get(self, client, url: str, *, params: dict):
         resp = client.get(url, headers={"Authorization": f"Bearer {self.access_token}", "Accept": "application/json"}, params=params)
@@ -396,7 +423,7 @@ class GoogleWorkspaceService:
         needle = raw_query.lower()
         list_all = needle in {"", "*", "all", "contacts", "list"}
         contacts: list[dict] = []
-        seen: set[str] = set()
+        index: dict[str, int] = {}
 
         # 1. Local workspace contacts.json (list all or exact/fuzzy voice-typo match)
         local_scored: list[tuple[float, dict]] = []
@@ -427,15 +454,12 @@ class GoogleWorkspaceService:
             except Exception:
                 pass
         for _, item in sorted(local_scored, key=lambda pair: pair[0], reverse=True):
-            key = (item.get("email") or item.get("phone") or item.get("name") or "").lower()
-            if key and key not in seen:
-                seen.add(key)
-                contacts.append({
-                    "name": item.get("name", ""),
-                    "email": item.get("email", ""),
-                    "phone": item.get("phone", ""),
-                    "source": "local_contacts",
-                })
+            self._merge_contact(contacts, index, {
+                "name": item.get("name", ""),
+                "email": item.get("email", ""),
+                "phone": item.get("phone", ""),
+                "source": "local_contacts",
+            })
 
         # 2. Google People API (connections list or My Contacts + Other Contacts search)
         google_connected = bool(self.access_token and CONTACTS_READ_SCOPE in self.granted_scopes)
@@ -451,7 +475,7 @@ class GoogleWorkspaceService:
                     if resp.status_code == 200:
                         body = resp.json()
                         google_total = body.get("totalPeople") or body.get("totalItems")
-                        self._append_people_entries(body.get("connections", []), contacts, seen, "google_contacts")
+                        self._append_people_entries(body.get("connections", []), contacts, index, "google_contacts")
                         # Saved connections are often empty while real contacts
                         # live in Other Contacts; merge both before counting.
                         other = None
@@ -459,7 +483,7 @@ class GoogleWorkspaceService:
                             other = self._authed_get(client, "https://people.googleapis.com/v1/otherContacts", params={"pageSize": max_results, "readMask": "names,emailAddresses,phoneNumbers"})
                         if other is not None and other.status_code == 200:
                             obody = other.json()
-                            self._append_people_entries(obody.get("otherContacts", []), contacts, seen, "google_other_contacts")
+                            self._append_people_entries(obody.get("otherContacts", []), contacts, index, "google_other_contacts")
                             other_total = obody.get("totalSize")
                             if isinstance(other_total, int):
                                 google_total = (google_total or 0) + other_total
@@ -478,7 +502,7 @@ class GoogleWorkspaceService:
                         )
                         if resp.status_code == 200:
                             source = "google_contacts" if "people:searchContacts" in endpoint else "google_other_contacts"
-                            self._append_people_entries(resp.json().get("results", []), contacts, seen, source)
+                            self._append_people_entries(resp.json().get("results", []), contacts, index, source)
                         elif resp.status_code in {401, 403}:
                             google_error = self._people_error(resp)
             except Exception:
@@ -503,10 +527,9 @@ class GoogleWorkspaceService:
                         msg = json.loads(self.gmail_read(message_id=item["id"], include_body=False)).get("message", {})
                         for hdr in (msg.get("from", ""), msg.get("to", "")):
                             if "@" in hdr and self._contact_match_score(raw_query, (hdr,)) >= 0.65:
-                                key = hdr.lower()
-                                if key not in seen:
-                                    seen.add(key)
-                                    contacts.append({"name": hdr, "email": hdr, "phone": "", "source": "gmail_history"})
+                                # Header may be a bare address; never
+                                # present it as a saved name.
+                                self._merge_contact(contacts, index, {"name": "", "email": hdr, "phone": "", "source": "gmail_history"})
             except GoogleToolError as exc:
                 google_error = google_error or str(exc)
             except Exception:
@@ -535,6 +558,15 @@ class GoogleWorkspaceService:
                 "google_total_count": google_total,
                 "count_capped": bool(google_total and google_total > len(limited)),
                 "google_connected": google_connected,
+                "with_name_count": sum(1 for c in limited if c.get("name")),
+                "with_phone_count": sum(1 for c in limited if c.get("phone")),
+                "guidance": (
+                    "name empty / name_saved=false means no name is saved for that contact; "
+                    "say 'no name saved' and never invent a name from the email address. "
+                    "phone empty means Google returned no phone number; numbers are only "
+                    "available for saved contacts, not Other Contacts, so do not claim the "
+                    "person has no number. If the user asked for names only, omit emails."
+                ),
                 **({"note": note} if note else {}),
                 "contacts": limited,
                 "retrieved_at": datetime.now(timezone.utc).isoformat(),
