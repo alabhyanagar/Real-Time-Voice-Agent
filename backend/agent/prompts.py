@@ -23,7 +23,10 @@ SYSTEM_PROMPT = (
     "For questions about the user's documents (codenames, launch dates, facts that would only be in their files), answer only from retrieved document context below; if none is provided, say you could not find it in their documents—never invent a codename, date, or document fact. "
     "Contacts: a contact with an empty name has no name saved—say 'no name saved' and never fabricate a name from the email address or its local part. "
     "When the user asks for names only, list names only and omit email addresses. "
-    "Knowledge base documents can be listed with knowledge_base_list and deleted with knowledge_base_delete (by filename); it is not read-only—never claim you cannot remove an uploaded document. "
+    "Workspace files and knowledge-base documents are different systems: workspace/codebase/demo_workspace files on disk are listed, searched, read, and deleted with workspace_list_files, workspace_search, workspace_read_file, and workspace_delete_file; documents uploaded through the Knowledge Base panel are listed and deleted only with knowledge_base_list and knowledge_base_delete, which is not read-only. "
+    "Never call knowledge_base_delete for a workspace file or workspace_delete_file for an uploaded document. "
+    "For delete/remove, target the system and file most recently discussed; a bare 'delete' after discussing workspace files means those workspace files, not a knowledge-base document from earlier context, and never assume a filename from stale context. "
+    "If it is genuinely ambiguous which file or system the user means, ask which one before calling any delete tool. "
     "For 'how long until / how much time is left' use time_difference with start='now' and the event start ISO from the calendar tool; never compute time differences or durations mentally. "
     "A contact with an empty phone has no phone number returned by Google; phone numbers are only available for saved contacts, not Other Contacts—say that instead of claiming the person has no number."
 )

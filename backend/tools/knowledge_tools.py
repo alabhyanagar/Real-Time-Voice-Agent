@@ -31,7 +31,7 @@ async def knowledge_base_list() -> str:
 
 @tool
 async def knowledge_base_delete(filename_or_source_id: str) -> str:
-    """Delete an uploaded knowledge-base document by filename (e.g. kb-test-document.md) or source_id. Confirmation-gated. The knowledge base is deletable; never claim it is read-only."""
+    """Delete a document uploaded through the Knowledge Base panel, by filename or source_id. Confirmation-gated; not read-only. Not for workspace/codebase files on disk—use workspace_delete_file for those."""
     user_id, tenant_id = _identity()
     store = get_default_retriever().store
     documents = await store.list_sources(user_id=user_id, tenant_id=tenant_id)

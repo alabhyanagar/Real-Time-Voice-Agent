@@ -499,7 +499,7 @@ def workspace_rename_file(source_path: str, destination_path: str, workspace_roo
 
 @tool
 def workspace_delete_file(relative_path: str, workspace_root: str = "default", include_hidden: bool = False, idempotency_key: str | None = None) -> str:
-    """Move a workspace file to the configured reversible trash directory."""
+    """Delete a workspace/codebase file on disk (e.g. in demo_workspace) by moving it to reversible trash. Confirmation-gated. Not for knowledge-base uploaded documents."""
     return WorkspaceService().delete_file(workspace_root=workspace_root, relative_path=relative_path, include_hidden=include_hidden)
 
 
