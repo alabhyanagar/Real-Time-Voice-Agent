@@ -50,7 +50,15 @@ def effective_tool_groups(config=settings) -> list[str]:
             continue
         if normalized == "telephony" and not has_telephony:
             continue
-        groups.append(normalized)
+        if normalized not in groups:
+            groups.append(normalized)
+    # Safe + knowledge-base tools have no external dependency and are named
+    # in the system prompt; always register them even if a stale .env
+    # TOOL_GROUPS predates the knowledge group (else the model calls
+    # knowledge_base_list, which is not in request.tools, and the turn dies).
+    for always in ("safe", "knowledge"):
+        if always not in groups:
+            groups.append(always)
     return groups
 
 
@@ -228,6 +236,17 @@ class LLMService:
                         continue
                 if attempt == 0 and not yielded_any and is_bad_tool_json:
                     logger.warning("LLM emitted malformed tool-call JSON; retrying turn once.")
+                    continue
+                is_unbound_tool = (
+                    "not in request.tools" in err_lower
+                    or "attempted to call tool" in err_lower
+                )
+                if attempt == 0 and not yielded_any and is_unbound_tool and self.tools_enabled:
+                    # Model called a tool outside the intent subset (the
+                    # prompt may name it). Nothing executed yet, so retry
+                    # the turn once with the full core tool set bound.
+                    logger.warning("LLM called an unbound tool; retrying turn once with full tool set.")
+                    self.graph.force_full_tools_once = True
                     continue
                 logger.error("Error streaming response from %s: %s", settings.LLM_PROVIDER, exc)
                 if is_rate_limit:

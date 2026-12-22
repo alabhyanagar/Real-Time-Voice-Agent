@@ -228,6 +228,7 @@ class ToolRegistry:
 _ALWAYS = {"calculate", "get_current_time", "time_difference",
            "knowledge_base_list", "knowledge_base_delete"}
 _INTENT_GROUPS = (
+    (("knowledge base", "knowledge-base", "document", "uploaded", "upload", "file"), {"knowledge_base_list", "knowledge_base_delete"}),
     (("email", "gmail", "inbox", "mail", "send it", "reply"), {"google_gmail_search", "google_gmail_read", "google_gmail_send", "google_contacts_search", "google_account_profile"}),
     (("calendar", "event", "meeting", "schedule", "appointment", "tomorrow", "reschedule", "cancel"), {"google_calendar_list", "google_calendar_create", "google_calendar_update", "google_calendar_cancel", "google_contacts_search"}),
     (("contact", "phone number", "address of"), {"google_contacts_search", "google_account_profile"}),

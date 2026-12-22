@@ -72,6 +72,7 @@ class VoiceAgentGraph:
         self.max_tool_calls = max_tool_calls
         self.on_tool_event = on_tool_event
         self._tool_calls = 0
+        self.force_full_tools_once = False
         self._last_confirmation_result = None
         self.last_resume_text = ""
         self.last_resume_interrupted = False
@@ -164,6 +165,11 @@ class VoiceAgentGraph:
         token_queue = (config.get("configurable") or {}).get("_token_queue")
         if int(state.get("tool_call_count", 0)) >= self.max_tool_calls or not self.tools:
             active_model = self.model
+        elif self.force_full_tools_once:
+            # Recovery retry after the provider rejected a call to a tool
+            # outside the intent subset: bind the full core set once.
+            self.force_full_tools_once = False
+            active_model = self.model.bind_tools(self.tools)
         else:
             # Bind only intent-relevant tools: full core schemas cost
             # ~2.2k tokens per call and exhaust Groq's TPM budget.
