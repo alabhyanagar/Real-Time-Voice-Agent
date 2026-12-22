@@ -68,7 +68,7 @@ def parse_retry_after_seconds(error_text: str, default: float = 2.0) -> float:
         value /= 1000.0
     elif unit.startswith("m"):
         value *= 60.0
-    return max(0.5, min(value, 35.0))
+    return max(0.5, min(value, 300.0))
 
 
 class LLMService:
@@ -81,6 +81,7 @@ class LLMService:
             core_only=getattr(settings, "CORE_TOOLS_ONLY", True),
         )
         self.tools_enabled = False
+        self._rate_limited_until = 0.0  # monotonic cooldown gate
         self.graph = VoiceAgentGraph(self.model)
         if settings.TOOLS_ENABLED and self.model is not None:
             try:
@@ -100,7 +101,7 @@ class LLMService:
         """True when a real LLM model is available (not the canned reply)."""
         return self.model is not None
 
-    async def _raw_stream(self, conversation_history, *, session_id, user_id, turn_id, generation_id, granted_scopes, retrieved_context):
+    async def _raw_stream(self, conversation_history, *, session_id, user_id, turn_id, generation_id, granted_scopes, retrieved_context, tenant_id=""):
         if self.tools_enabled:
             state = make_initial_state(
                 conversation_history,
@@ -116,6 +117,7 @@ class LLMService:
                 user_id=user_id,
                 turn_id=turn_id,
                 generation_id=generation_id,
+                tenant_id=tenant_id or user_id,
                 granted_scopes=(
                     (granted_scopes or frozenset())
                     | get_default_google_oauth_service().scopes_for_user(user_id)
@@ -147,6 +149,7 @@ class LLMService:
         generation_id: str = "local-generation",
         granted_scopes: frozenset[str] | None = None,
         retrieved_context: list[dict] | None = None,
+        tenant_id: str = "",
     ) -> AsyncGenerator[str, None]:
         """Yield text chunks, failing visibly instead of hanging.
 
@@ -155,6 +158,19 @@ class LLMService:
         pipeline can show the user an error and end the turn.
         """
         yielded_any = False
+        # Cooldown gate: after a 429, wait out the provider window inside
+        # the turn (spoken progress covers the wait) instead of sending
+        # immediately and burning more TPM on another doomed request.
+        import time as _gate_time
+        remaining_cooldown = getattr(self, "_rate_limited_until", 0.0) - _gate_time.monotonic()
+        if remaining_cooldown > 45:
+            raise ProviderTurnError(
+                f"I hit a temporary rate limit with the language model. Please wait about {math.ceil(remaining_cooldown)} seconds and try again.",
+                code="PROVIDER_RATE_LIMITED",
+            )
+        if remaining_cooldown > 0:
+            logger.warning("LLM rate-limit cooldown: waiting %.1fs before sending.", remaining_cooldown)
+            await asyncio.sleep(remaining_cooldown)
         idle_timeout = float(getattr(settings, "PROVIDER_TURN_TIMEOUT_SECONDS", 60.0))
         total_timeout = float(getattr(settings, "PROVIDER_TURN_TOTAL_TIMEOUT_SECONDS", 180.0))
         import time as _time
@@ -168,6 +184,7 @@ class LLMService:
                 generation_id=generation_id,
                 granted_scopes=granted_scopes,
                 retrieved_context=retrieved_context,
+                tenant_id=tenant_id or user_id,
             )
             iterator = stream.__aiter__()
             try:
@@ -198,11 +215,17 @@ class LLMService:
                     or "parse tool call arguments" in err_lower
                     or "tool call arguments as json" in err_lower
                 )
-                if attempt == 0 and not yielded_any and is_rate_limit:
+                if is_rate_limit:
                     wait = parse_retry_after_seconds(str(exc))
-                    logger.warning("LLM stream hit rate limit; retrying once after %.1fs.", wait)
-                    await asyncio.sleep(wait)
-                    continue
+                    import time as _rl_time
+                    self._rate_limited_until = _rl_time.monotonic() + wait
+                    if attempt == 0 and not yielded_any and wait <= 40:
+                        # Wait out the window and retry once in-turn; the
+                        # pipeline's spoken progress covers the silence.
+                        logger.warning("LLM stream hit rate limit; retrying once after %.1fs.", wait)
+                        await asyncio.sleep(wait)
+                        self._rate_limited_until = 0.0
+                        continue
                 if attempt == 0 and not yielded_any and is_bad_tool_json:
                     logger.warning("LLM emitted malformed tool-call JSON; retrying turn once.")
                     continue

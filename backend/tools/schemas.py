@@ -25,6 +25,7 @@ class ToolContext(BaseModel):
     turn_id: str = Field(min_length=1)
     generation_id: str = Field(min_length=1)
     client_type: str = "web"
+    tenant_id: str = ""
     granted_scopes: frozenset[str] = frozenset()
 
 

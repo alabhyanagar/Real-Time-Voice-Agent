@@ -41,3 +41,49 @@ def get_current_time(timezone_name: str = "UTC") -> str:
     except ZoneInfoNotFoundError:
         return f"Error: unknown timezone '{timezone_name}'. Use an IANA timezone name."
     return datetime.now(timezone.utc).astimezone(zone).isoformat(timespec="seconds")
+
+
+def _parse_moment(value: str, zone: ZoneInfo) -> datetime:
+    text = value.strip()
+    if text.lower() in {"now", "current time", "today"}:
+        return datetime.now(zone)
+    parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=zone)
+    return parsed.astimezone(zone)
+
+
+@tool
+def time_difference(start: str, end: str, timezone_name: str = "") -> str:
+    """Exact difference between two datetimes. Use for 'how long until/how much time is left'.
+    Pass start='now' and end as ISO-8601 from the calendar tool (e.g. 2026-12-23T10:00:00+05:30).
+    Never compute time differences mentally."""
+    from backend.core.config import settings
+
+    tz_name = timezone_name or getattr(settings, "USER_TIMEZONE", "Asia/Kolkata") or "Asia/Kolkata"
+    try:
+        zone = ZoneInfo(tz_name)
+    except (ZoneInfoNotFoundError, ValueError):
+        return f"Error: unknown timezone '{tz_name}'."
+    try:
+        start_dt = _parse_moment(start, zone)
+        end_dt = _parse_moment(end, zone)
+    except ValueError:
+        return "Error: datetimes must be ISO-8601 (e.g. 2026-12-23T10:00:00+05:30) or 'now'."
+    seconds = (end_dt - start_dt).total_seconds()
+    sign = "from now" if seconds >= 0 else "ago"
+    total_minutes = round(abs(seconds) / 60)
+    days, rem = divmod(total_minutes, 24 * 60)
+    hours, minutes = divmod(rem, 60)
+    parts = []
+    if days:
+        parts.append(f"{days} day{'s' if days != 1 else ''}")
+    if hours or days:
+        parts.append(f"{hours} hour{'s' if hours != 1 else ''}")
+    parts.append(f"{minutes} minute{'s' if minutes != 1 else ''}")
+    human = " ".join(parts)
+    return (
+        f"{human} {sign} (start {start_dt.isoformat(timespec='seconds')}, "
+        f"end {end_dt.isoformat(timespec='seconds')}, timezone {tz_name}, "
+        f"total_minutes={total_minutes if seconds >= 0 else -total_minutes})"
+    )

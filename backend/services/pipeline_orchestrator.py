@@ -801,6 +801,7 @@ class PipelineOrchestrator:
                     | get_default_microsoft_oauth_service().scopes_for_user(self.session.user_id)
                 ),
                 retrieved_context=retrieved_context,
+                tenant_id=self.session.tenant_id,
             )
 
             async def token_collector():

@@ -676,21 +676,31 @@ function renderRagDocs() {
         row.className = 'flex items-center justify-between bg-slate-800/70 border border-slate-700/70 rounded-lg px-2.5 py-1';
         const label = document.createElement('span');
         label.className = 'truncate text-slate-200';
-        label.textContent = `${doc.filename} (${doc.chunks_added} chunks)`;
+        label.textContent = `${doc.filename} (${doc.chunks ?? doc.chunks_added ?? '?'} chunks)`;
         const del = document.createElement('button');
         del.type = 'button';
         del.className = 'text-rose-300 hover:text-rose-200 ml-2 shrink-0';
         del.textContent = 'Remove';
         del.onclick = async () => {
             await fetch(`/api/v1/rag/documents/${encodeURIComponent(doc.source_id)}`, { method: 'DELETE' });
-            const idx = uploadedDocs.findIndex((d) => d.source_id === doc.source_id);
-            if (idx >= 0) uploadedDocs.splice(idx, 1);
-            renderRagDocs();
+            await refreshRagDocs();
         };
         row.append(label, del);
         return row;
     }));
 }
+
+async function refreshRagDocs() {
+    try {
+        const resp = await fetch('/api/v1/rag/documents');
+        if (!resp.ok) return;
+        const data = await resp.json();
+        uploadedDocs.length = 0;
+        uploadedDocs.push(...(data.documents || []));
+        renderRagDocs();
+    } catch (e) { /* panel keeps last known list */ }
+}
+refreshRagDocs();
 
 if (ragUploadBtn) {
     ragUploadBtn.addEventListener('click', async () => {
@@ -722,8 +732,7 @@ if (ragUploadBtn) {
                 throw new Error(err.detail || 'Upload failed');
             }
             const data = await resp.json();
-            uploadedDocs.push({ filename: file.name, source_id: data.source_id, chunks_added: data.chunks_added || 1 });
-            renderRagDocs();
+            await refreshRagDocs();
             if (ragFileInput) ragFileInput.value = '';
             if (ragStatus) ragStatus.textContent = 'Indexed';
         } catch (err) {

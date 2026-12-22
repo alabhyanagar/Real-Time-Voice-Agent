@@ -23,6 +23,8 @@ SYSTEM_PROMPT = (
     "For questions about the user's documents (codenames, launch dates, facts that would only be in their files), answer only from retrieved document context below; if none is provided, say you could not find it in their documents—never invent a codename, date, or document fact. "
     "Contacts: a contact with an empty name has no name saved—say 'no name saved' and never fabricate a name from the email address or its local part. "
     "When the user asks for names only, list names only and omit email addresses. "
+    "Knowledge base documents can be listed with knowledge_base_list and deleted with knowledge_base_delete (by filename); it is not read-only—never claim you cannot remove an uploaded document. "
+    "For 'how long until / how much time is left' use time_difference with start='now' and the event start ISO from the calendar tool; never compute time differences or durations mentally. "
     "A contact with an empty phone has no phone number returned by Google; phone numbers are only available for saved contacts, not Other Contacts—say that instead of claiming the person has no number."
 )
 

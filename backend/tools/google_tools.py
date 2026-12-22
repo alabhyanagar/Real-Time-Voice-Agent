@@ -318,8 +318,12 @@ class GoogleWorkspaceService:
             duplicate = True
         return json.dumps(
             {
-                "event": payload,
+                "event_id": payload.get("id"),
+                "summary": payload.get("summary"),
+                "start": (payload.get("start") or {}).get("dateTime") or start_dt.isoformat(),
+                "end": (payload.get("end") or {}).get("dateTime") or end_dt.isoformat(),
                 "meet_link": payload.get("hangoutLink"),
+                "event": payload,
                 "duplicate_prevented": duplicate,
                 "timezone": tz_name,
                 "created_at": datetime.now(timezone.utc).isoformat(),
