@@ -36,6 +36,7 @@ CALENDAR_EVENTS_SCOPE = "https://www.googleapis.com/auth/calendar.events"
 DRIVE_METADATA_SCOPE = "https://www.googleapis.com/auth/drive.metadata.readonly"
 DRIVE_READ_SCOPE = "https://www.googleapis.com/auth/drive.readonly"
 DRIVE_FILE_SCOPE = "https://www.googleapis.com/auth/drive.file"
+DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
 CONTACTS_READ_SCOPE = "https://www.googleapis.com/auth/contacts.readonly"
 CONTACTS_OTHER_READ_SCOPE = "https://www.googleapis.com/auth/contacts.other.readonly"
 
@@ -767,39 +768,237 @@ class GoogleWorkspaceService:
         clean_attendees = self._clean_attendees(attendees or [])
         return json.dumps({"draft": {"calendar_id": calendar_id, "summary": summary, "start": start, "end": end, "description": description, "attendees": clean_attendees}, "requires_confirmation": True}, separators=(",", ":"))
 
-    def drive_search(self, *, query: str, max_results: int = 10) -> str:
-        if not query.strip() or len(query) > 500:
-            raise GoogleToolError("Drive query must contain 1-500 characters")
-        payload = self._request("GET", "/drive/v3/files", scope=DRIVE_METADATA_SCOPE, params={"q": query, "pageSize": max_results, "fields": "files(id,name,mimeType,modifiedTime,size),nextPageToken"})
-        return json.dumps({"query": query, "items": payload.get("files", [])[:max_results], "next_page_token": payload.get("nextPageToken"), "retrieved_at": datetime.now(timezone.utc).isoformat()}, separators=(",", ":"))
+    # --- Google Drive -----------------------------------------------------
+    _DRIVE_FIELDS = "files(id,name,mimeType,modifiedTime,size,webViewLink),nextPageToken"
+    _EXPORT_MIME = {
+        "application/vnd.google-apps.document": "text/plain",
+        "application/vnd.google-apps.spreadsheet": "text/csv",
+        "application/vnd.google-apps.presentation": "text/plain",
+    }
 
-    def drive_read(self, *, file_id: str) -> str:
-        if not file_id or "/" in file_id:
-            raise GoogleToolError("Invalid Drive file ID")
-        payload = self._request("GET", f"/drive/v3/files/{quote(file_id, safe='')}", scope=DRIVE_READ_SCOPE, params={"alt": "media"})
-        return json.dumps({"file_id": file_id, "file": payload, "retrieved_at": datetime.now(timezone.utc).isoformat()}, separators=(",", ":"))
+    def _require_any(self, scopes: tuple[str, ...]) -> None:
+        if not self.access_token:
+            raise GoogleToolError(self.NOT_CONNECTED)
+        if not any(s in self.granted_scopes for s in scopes):
+            raise GoogleToolError(
+                "Google account is connected without the needed Drive permission. "
+                "Please reconnect Google in the UI and approve Drive access."
+            )
 
-    def drive_create(self, *, name: str, mime_type: str = "text/plain") -> str:
+    def _request_bytes(self, method: str, path: str, *, scopes: tuple[str, ...],
+                       params: dict | None = None, data: bytes | None = None,
+                       content_type: str | None = None, _retried: bool = False) -> bytes:
+        self._require_any(scopes)
+        client = self.client or httpx.Client(timeout=settings.GOOGLE_TIMEOUT_SECONDS)
+        close = self.client is None
+        headers = {"Authorization": f"Bearer {self.access_token}"}
+        if content_type:
+            headers["Content-Type"] = content_type
+        try:
+            response = client.request(
+                method, f"{settings.GOOGLE_API_BASE_URL.rstrip('/')}{path}",
+                headers=headers, params=params, content=data)
+            if response.status_code == 401 and not _retried and self._refresh_access_token():
+                return self._request_bytes(method, path, scopes=scopes, params=params,
+                                           data=data, content_type=content_type, _retried=True)
+            if response.status_code in {401, 403}:
+                raise GoogleToolError(
+                    f"Google OAuth authorization was rejected ({response.status_code}). "
+                    "Please reconnect Google in the UI and approve Drive access.")
+            if response.status_code >= 400:
+                raise GoogleToolError(f"Google API error {response.status_code}: {response.text[:300]}")
+            return response.content or b""
+        except GoogleToolError:
+            raise
+        except httpx.HTTPError as exc:
+            raise GoogleToolError("Google Workspace request failed") from exc
+        finally:
+            if close:
+                client.close()
+
+    @staticmethod
+    def _drive_item(f: dict) -> dict:
+        return {"id": f.get("id"), "name": f.get("name"), "mime_type": f.get("mimeType"),
+                "modified_time": f.get("modifiedTime"), "size": f.get("size"),
+                "link": f.get("webViewLink")}
+
+    def drive_search(self, *, query: str = "", max_results: int = 10) -> str:
+        max_results = max(1, min(int(max_results or 10), 25))
+        text = (query or "").strip()
+        params: dict = {"pageSize": max_results, "fields": self._DRIVE_FIELDS,
+                        "orderBy": "modifiedTime desc"}
+        if not text or text.lower() in {"recent", "latest", "my drive", "drive"}:
+            params["q"] = "trashed = false"
+            label = "recent files"
+        elif "contains" in text or "=" in text:
+            params["q"] = f"({text}) and trashed = false"
+            label = text
+        else:
+            esc = text.replace("\\", "\\\\").replace("'", "\\'")
+            params["q"] = f"(name contains '{esc}' or fullText contains '{esc}') and trashed = false"
+            label = text
+        payload = self._request("GET", "/drive/v3/files", scope=DRIVE_METADATA_SCOPE
+                                if DRIVE_METADATA_SCOPE in self.granted_scopes else DRIVE_READ_SCOPE,
+                                params=params)
+        items = [self._drive_item(f) for f in payload.get("files", [])[:max_results]]
+        out: dict = {"query": label, "found": bool(items), "count": len(items), "items": items,
+                     "guidance": ("List only these Drive files (name + modified date). Never invent "
+                                  "Drive files or content. If count is 0, say not found in Google "
+                                  "Drive and suggest trying a shorter name or a word from the document."),
+                     "retrieved_at": datetime.now(timezone.utc).isoformat()}
+        if not items and text:
+            out["suggestions"] = ["Try a shorter file name", "Try a word that appears inside the document",
+                                  "Ask for recent Drive files"]
+        return json.dumps(out, separators=(",", ":"))
+
+    def _drive_resolve(self, name_or_id: str) -> dict:
+        value = (name_or_id or "").strip()
+        if not value:
+            raise GoogleToolError("Tell me the Drive file name or ID.")
+        if re.fullmatch(r"[A-Za-z0-9_-]{20,}", value):
+            try:
+                meta = self._request("GET", f"/drive/v3/files/{quote(value, safe='')}",
+                                     scope=DRIVE_METADATA_SCOPE if DRIVE_METADATA_SCOPE in self.granted_scopes else DRIVE_READ_SCOPE,
+                                     params={"fields": "id,name,mimeType,modifiedTime,size,webViewLink,trashed"})
+                if not meta.get("trashed"):
+                    return meta
+            except GoogleToolError:
+                pass
+        found = json.loads(self.drive_search(query=value, max_results=10))["items"]
+        if not found:
+            raise GoogleToolError(
+                f"No file matching '{value[:80]}' found in Google Drive. "
+                "Try a shorter name or ask for recent Drive files.")
+        exact = [f for f in found if (f["name"] or "").lower() == value.lower()]
+        if len(exact) == 1:
+            chosen = exact[0]
+        elif len(found) == 1:
+            chosen = found[0]
+        else:
+            scored = sorted(found, key=lambda f: SequenceMatcher(
+                None, value.lower(), (f["name"] or "").lower()).ratio(), reverse=True)
+            if SequenceMatcher(None, value.lower(), (scored[0]["name"] or "").lower()).ratio() >= 0.85 \
+                    and scored[0]["name"] != scored[1]["name"]:
+                chosen = scored[0]
+            else:
+                names = ", ".join(f["name"] for f in found[:5])
+                raise GoogleToolError(
+                    f"Several Drive files match '{value[:80]}': {names}. Ask the user which one.")
+        return {"id": chosen["id"], "name": chosen["name"], "mimeType": chosen["mime_type"],
+                "modifiedTime": chosen["modified_time"], "size": chosen["size"],
+                "webViewLink": chosen["link"]}
+
+    def _drive_text(self, meta: dict) -> tuple[str, str]:
+        """Return (text, note) for a Drive file; honest note for binary types."""
+        mime = meta.get("mimeType") or ""
+        fid = quote(str(meta["id"]), safe="")
+        if mime in self._EXPORT_MIME:
+            raw = self._request_bytes("GET", f"/drive/v3/files/{fid}/export",
+                                      scopes=(DRIVE_READ_SCOPE, DRIVE_SCOPE),
+                                      params={"mimeType": self._EXPORT_MIME[mime]})
+            return raw.decode("utf-8", "replace"), ""
+        raw = self._request_bytes("GET", f"/drive/v3/files/{fid}",
+                                  scopes=(DRIVE_READ_SCOPE, DRIVE_SCOPE),
+                                  params={"alt": "media"})
+        if mime == "application/pdf" or (meta.get("name") or "").lower().endswith(".pdf"):
+            try:
+                import io
+                from pypdf import PdfReader
+                pages = [p.extract_text() or "" for p in PdfReader(io.BytesIO(raw)).pages[:20]]
+                return "\n".join(pages).strip(), ""
+            except Exception:
+                return "", "Could not extract text from this PDF."
+        if mime.startswith("text/") or mime in {"application/json", ""}:
+            return raw.decode("utf-8", "replace"), ""
+        return "", f"File type {mime or 'unknown'} cannot be read as text."
+
+    def drive_read(self, *, name_or_id: str) -> str:
+        meta = self._drive_resolve(name_or_id)
+        text, note = self._drive_text(meta)
+        text = re.sub(r"\n{3,}", "\n\n", text).strip()
+        cap = 6000
+        return json.dumps({
+            "found": True, "file": self._drive_item(meta),
+            "content": text[:cap], "truncated": len(text) > cap,
+            **({"note": note} if note else {}),
+            "guidance": ("Read or summarize only this content; never invent Drive file content. "
+                         "If truncated, say so and offer to continue. If content is empty, "
+                         "report the note honestly."),
+            "retrieved_at": datetime.now(timezone.utc).isoformat(),
+        }, separators=(",", ":"))
+
+    def drive_create(self, *, name: str, content: str = "", mime_type: str | None = None) -> str:
         self._bounded(name, 300)
-        payload = self._request("POST", "/drive/v3/files", scope=DRIVE_FILE_SCOPE, json_body={"name": name, "mimeType": mime_type})
-        return json.dumps({"file": payload, "created_at": datetime.now(timezone.utc).isoformat()}, separators=(",", ":"))
+        if len(content or "") > 100_000:
+            raise GoogleToolError("Drive content must be at most 100000 characters")
+        if mime_type is None:
+            mime_type = "text/plain" if re.search(r"\.(txt|md|csv|json)$", name, re.I) \
+                else "application/vnd.google-apps.document"
+        boundary = f"voice-agent-{uuid4().hex}"
+        metadata = json.dumps({"name": name, "mimeType": mime_type})
+        body = (f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata}\r\n"
+                f"--{boundary}\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n{content or ''}\r\n"
+                f"--{boundary}--\r\n").encode()
+        raw = self._request_bytes(
+            "POST", "/upload/drive/v3/files", scopes=(DRIVE_FILE_SCOPE, DRIVE_SCOPE),
+            params={"uploadType": "multipart", "fields": "id,name,mimeType,webViewLink"},
+            data=body, content_type=f"multipart/related; boundary={boundary}")
+        payload = json.loads(raw or b"{}")
+        return json.dumps({"created": True, "file": self._drive_item(payload),
+                           "system": "Google Drive",
+                           "created_at": datetime.now(timezone.utc).isoformat()},
+                          separators=(",", ":"))
 
-    def drive_update(self, *, file_id: str, name: str | None = None, description: str | None = None) -> str:
-        if not file_id or "/" in file_id or (name is None and description is None):
-            raise GoogleToolError("Drive update requires a valid ID and field")
-        body = {}
-        if name is not None:
-            body["name"] = self._bounded(name, 300)
-        if description is not None:
-            body["description"] = self._bounded(description, 1000)
-        payload = self._request("PATCH", f"/drive/v3/files/{quote(file_id, safe='')}", scope=DRIVE_FILE_SCOPE, json_body=body)
-        return json.dumps({"file": payload, "updated_at": datetime.now(timezone.utc).isoformat()}, separators=(",", ":"))
+    def drive_update(self, *, name_or_id: str, append_text: str | None = None,
+                     content: str | None = None, name: str | None = None,
+                     description: str | None = None) -> str:
+        if append_text is None and content is None and name is None and description is None:
+            raise GoogleToolError("Drive update needs append_text, content, name, or description")
+        meta = self._drive_resolve(name_or_id)
+        fid = quote(str(meta["id"]), safe="")
+        if name is not None or description is not None:
+            body = {}
+            if name is not None:
+                body["name"] = self._bounded(name, 300)
+            if description is not None:
+                body["description"] = self._bounded(description, 1000)
+            meta = self._request("PATCH", f"/drive/v3/files/{fid}", scope=DRIVE_SCOPE,
+                                 params={"fields": "id,name,mimeType,modifiedTime,webViewLink"},
+                                 json_body=body)
+        if append_text is not None or content is not None:
+            mime = meta.get("mimeType") or ""
+            if mime == "application/vnd.google-apps.spreadsheet":
+                raise GoogleToolError("Appending to a Google Sheet by voice is not supported yet.")
+            if content is not None:
+                new_text = content
+            else:
+                existing, note = self._drive_text(meta)
+                if note and not existing:
+                    raise GoogleToolError(f"Cannot append: {note}")
+                new_text = (existing.rstrip() + "\n" + append_text) if existing.strip() else append_text
+            if len(new_text) > 100_000:
+                raise GoogleToolError("Drive content must be at most 100000 characters")
+            raw = self._request_bytes(
+                "PATCH", f"/upload/drive/v3/files/{fid}", scopes=(DRIVE_SCOPE,),
+                params={"uploadType": "media", "fields": "id,name,mimeType,modifiedTime,webViewLink"},
+                data=new_text.encode(), content_type="text/plain; charset=UTF-8")
+            meta = json.loads(raw or b"{}") or meta
+        return json.dumps({"updated": True, "file": self._drive_item(meta),
+                           "system": "Google Drive",
+                           "note": "Google Docs are rewritten as plain text; formatting may be lost.",
+                           "updated_at": datetime.now(timezone.utc).isoformat()},
+                          separators=(",", ":"))
 
-    def drive_delete(self, *, file_id: str) -> str:
-        if not file_id or "/" in file_id:
-            raise GoogleToolError("Invalid Drive file ID")
-        self._request("DELETE", f"/drive/v3/files/{quote(file_id, safe='')}", scope=DRIVE_FILE_SCOPE)
-        return json.dumps({"file_id": file_id, "trashed": True, "deleted_at": datetime.now(timezone.utc).isoformat()}, separators=(",", ":"))
+    def drive_delete(self, *, name_or_id: str) -> str:
+        meta = self._drive_resolve(name_or_id)
+        fid = quote(str(meta["id"]), safe="")
+        # Trash (recoverable), never permanent delete.
+        self._request("PATCH", f"/drive/v3/files/{fid}", scope=DRIVE_SCOPE,
+                      json_body={"trashed": True})
+        return json.dumps({"trashed": True, "file": self._drive_item(meta),
+                           "system": "Google Drive",
+                           "deleted_at": datetime.now(timezone.utc).isoformat()},
+                          separators=(",", ":"))
 
     @staticmethod
     def _bounded(value: str, limit: int) -> str:
@@ -1001,30 +1200,30 @@ def google_calendar_cancel(event_id: str, calendar_id: str = "primary") -> str:
 
 
 @tool
-def google_drive_search(query: str, max_results: int = 10) -> str:
-    """Search Drive metadata with read-only OAuth."""
-    return GoogleWorkspaceService(granted_scopes={DRIVE_METADATA_SCOPE}).drive_search(query=query, max_results=max_results)
+def google_drive_search(query: str = "", max_results: int = 10) -> str:
+    """Find files in Google Drive by name or content words (e.g. 'resume'); empty query lists recent Drive files."""
+    return GoogleWorkspaceService(granted_scopes={DRIVE_METADATA_SCOPE, DRIVE_READ_SCOPE}).drive_search(query=query, max_results=max_results)
 
 
 @tool
-def google_drive_read(file_id: str) -> str:
-    """Read a selected Drive file through the read-only API."""
-    return GoogleWorkspaceService(granted_scopes={DRIVE_READ_SCOPE}).drive_read(file_id=file_id)
+def google_drive_read(name_or_id: str) -> str:
+    """Read/summarize a Google Drive document by name or ID (Docs/Sheets/Slides/PDF/text)."""
+    return GoogleWorkspaceService(granted_scopes={DRIVE_READ_SCOPE, DRIVE_METADATA_SCOPE}).drive_read(name_or_id=name_or_id)
 
 
 @tool
-def google_drive_create(name: str, mime_type: str = "text/plain") -> str:
-    """Create Drive metadata after executor confirmation."""
-    return GoogleWorkspaceService(granted_scopes={DRIVE_FILE_SCOPE}).drive_create(name=name, mime_type=mime_type)
+def google_drive_create(name: str, content: str = "") -> str:
+    """Create a document in Google Drive with the given name and content. Confirmation-gated."""
+    return GoogleWorkspaceService(granted_scopes={DRIVE_FILE_SCOPE, DRIVE_SCOPE}).drive_create(name=name, content=content)
 
 
 @tool
-def google_drive_update(file_id: str, name: str | None = None, description: str | None = None) -> str:
-    """Update Drive metadata after executor confirmation."""
-    return GoogleWorkspaceService(granted_scopes={DRIVE_FILE_SCOPE}).drive_update(file_id=file_id, name=name, description=description)
+def google_drive_update(name_or_id: str, append_text: str | None = None, content: str | None = None, name: str | None = None) -> str:
+    """Append to or replace a Google Drive document by name or ID, or rename it. Confirmation-gated."""
+    return GoogleWorkspaceService(granted_scopes={DRIVE_SCOPE}).drive_update(name_or_id=name_or_id, append_text=append_text, content=content, name=name)
 
 
 @tool
-def google_drive_delete(file_id: str) -> str:
-    """Move a Drive file to trash after executor confirmation."""
-    return GoogleWorkspaceService(granted_scopes={DRIVE_FILE_SCOPE}).drive_delete(file_id=file_id)
+def google_drive_delete(name_or_id: str) -> str:
+    """Move a Google Drive file (not workspace/KB) to Drive trash by name or ID. Confirmation-gated."""
+    return GoogleWorkspaceService(granted_scopes={DRIVE_SCOPE}).drive_delete(name_or_id=name_or_id)

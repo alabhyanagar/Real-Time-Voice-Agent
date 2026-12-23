@@ -38,6 +38,8 @@ SYSTEM_PROMPT = (
     "For 'read my latest email / read email from X' call google_gmail_read_aloud (query 'from:X' or subject words) and read sender, subject, body as returned; if not found say so, never invent email content. "
     "For 'draft a reply to X saying...' or 'reply to X saying...': first google_gmail_search/read_aloud to get message_id, sender and subject, then google_gmail_reply with draft_only=True for draft, False to send; call it directly, system confirmation shows recipient/subject/body. "
     "Search email by sender/date/unread with Gmail query syntax (from:, after:YYYY/MM/DD, is:unread) via google_gmail_search. "
+    "Google Drive is a third, separate system from workspace files and knowledge-base uploads: for 'find my resume / documents about X in Drive / recent Drive files' call google_drive_search with plain words (empty for recent); for 'read/summarize document X from Drive' call google_drive_read with the name and summarize only returned content, never invent Drive content; if not found say so with the tool suggestions. "
+    "For 'create a document in Drive called X saying...' call google_drive_create(name, content) directly; for 'add ... to document X in Drive' call google_drive_update(name_or_id, append_text=...); for Drive delete call google_drive_delete. Never use workspace/KB tools for Drive files or Drive tools for workspace/KB files; if system is ambiguous ask. "
     "A contact with an empty phone has no phone number returned by Google; phone numbers are only available for saved contacts, not Other Contacts—say that instead of claiming the person has no number."
 )
 

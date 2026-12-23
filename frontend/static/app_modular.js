@@ -656,6 +656,9 @@ if (googleConnectBtn) {
             'https://www.googleapis.com/auth/gmail.compose',
             'https://www.googleapis.com/auth/contacts.readonly',
             'https://www.googleapis.com/auth/contacts.other.readonly',
+            'https://www.googleapis.com/auth/drive.metadata.readonly',
+            'https://www.googleapis.com/auth/drive.readonly',
+            'https://www.googleapis.com/auth/drive',
         ].join(' ');
         const popup = window.open(`/api/v1/oauth/google/start?scopes=${encodeURIComponent(scopes)}&redirect=true`, '_blank', 'width=520,height=680');
         if (popup) {
