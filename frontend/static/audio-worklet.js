@@ -3,6 +3,8 @@ class VoiceCaptureProcessor extends AudioWorkletProcessor {
         super();
         const procOptions = options.processorOptions || {};
         this.targetRate = procOptions.targetSampleRate || 16000;
+        // sampleRate is a global provided by AudioWorkletGlobalScope
+        this.sourceSampleRate = sampleRate || 16000;
         // Batch into 20ms frames (320 samples at 16kHz = 640 bytes) to maintain real-time performance while preventing rate-limit flooding
         this.chunkDurationMs = procOptions.chunkDurationMs || 20;
         this.chunkSamples = Math.floor(this.targetRate * (this.chunkDurationMs / 1000));
@@ -12,7 +14,7 @@ class VoiceCaptureProcessor extends AudioWorkletProcessor {
     process(inputs) {
         const input = inputs[0] && inputs[0][0];
         if (!input || !input.length) return true;
-        const ratio = sampleRate / this.targetRate;
+        const ratio = this.sourceSampleRate / this.targetRate;
         for (let i = 0; i < input.length; i++) this.buffer.push(input[i]);
 
         while (Math.floor(this.buffer.length / ratio) >= this.chunkSamples) {

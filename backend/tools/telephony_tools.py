@@ -51,6 +51,19 @@ class TwilioService:
             return response.json() if response.content else {}
         except TelephonyToolError:
             raise
+        except httpx.HTTPStatusError as exc:
+            detail = ""
+            try:
+                body = exc.response.json()
+                code = body.get("code")
+                msg = str(body.get("message") or "").strip()
+                if code and msg:
+                    detail = f"Twilio error {code}: {msg}"
+                elif msg:
+                    detail = f"Twilio error ({exc.response.status_code}): {msg}"
+            except ValueError:
+                detail = ""
+            raise TelephonyToolError((detail or f"Twilio request failed ({exc.response.status_code})")[:240]) from exc
         except (httpx.HTTPError, ValueError) as exc:
             raise TelephonyToolError("Twilio request failed") from exc
         finally:
@@ -78,12 +91,35 @@ class TwilioService:
             raise TelephonyToolError("Call purpose/script exceeds configured limits")
         return json.dumps({"draft": {"to": to, "from": settings.TWILIO_FROM_NUMBER, "purpose": purpose, "script": script}, "requires_confirmation": True}, separators=(",", ":"))
 
-    def call_place(self, *, to: str, purpose: str = "") -> str:
+    @staticmethod
+    def _build_inline_twiml(message: str = "", purpose: str = "") -> str:
+        """Build XML-escaped inline TwiML so trial calls work without TwiML Bins or webhooks."""
+        from xml.sax.saxutils import escape
+
+        spoken = (message or "").strip() or (purpose or "").strip() or "Hello. This is a voice call placed by your assistant."
+        escaped = escape(spoken[:500])
+        return f"<Response><Say>{escaped}</Say></Response>"
+
+    def call_place(self, *, to: str, purpose: str = "", message: str = "") -> str:
         to = self._phone(to)
-        if not settings.TWILIO_FROM_NUMBER or not settings.TWILIO_VOICE_WEBHOOK_URL:
-            raise TelephonyToolError("Twilio voice sender or webhook URL is not configured")
-        payload = self._request("POST", "/Calls.json", {"To": to, "From": settings.TWILIO_FROM_NUMBER, "Url": settings.TWILIO_VOICE_WEBHOOK_URL, "StatusCallback": settings.TWILIO_STATUS_CALLBACK_URL})
-        return json.dumps({"call_sid": payload.get("sid"), "status": payload.get("status"), "to": to, "purpose": purpose[:500], "placed_at": datetime.now(timezone.utc).isoformat()}, separators=(",", ":"))
+        if not settings.TWILIO_FROM_NUMBER:
+            raise TelephonyToolError("Twilio voice sender number is not configured")
+        request_data = {
+            "To": to,
+            "From": settings.TWILIO_FROM_NUMBER,
+        }
+        webhook_url = (settings.TWILIO_VOICE_WEBHOOK_URL or "").strip()
+        if webhook_url:
+            request_data["Url"] = webhook_url
+            twiml_mode = "webhook"
+        else:
+            request_data["Twiml"] = self._build_inline_twiml(message=message, purpose=purpose)
+            twiml_mode = "inline"
+        status_callback = (settings.TWILIO_STATUS_CALLBACK_URL or "").strip()
+        if status_callback:
+            request_data["StatusCallback"] = status_callback
+        payload = self._request("POST", "/Calls.json", request_data)
+        return json.dumps({"call_sid": payload.get("sid"), "status": payload.get("status"), "to": to, "purpose": purpose[:500], "twiml_mode": twiml_mode, "placed_at": datetime.now(timezone.utc).isoformat()}, separators=(",", ":"))
 
     def call_status(self, *, call_sid: str) -> str:
         call_sid = self._sid(call_sid)
@@ -120,9 +156,9 @@ def call_draft(to: str, purpose: str, script: str = "") -> str:
 
 
 @tool
-def call_place(to: str, purpose: str = "") -> str:
-    """Place an outbound call after executor confirmation."""
-    return TwilioService().call_place(to=to, purpose=purpose)
+def call_place(to: str, purpose: str = "", message: str = "") -> str:
+    """Place an outbound call after executor confirmation. Uses inline TwiML when TWILIO_VOICE_WEBHOOK_URL is unset."""
+    return TwilioService().call_place(to=to, purpose=purpose, message=message)
 
 
 @tool

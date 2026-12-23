@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import concurrent.futures
 import hashlib
 import json
+import logging
 import sqlite3
 import secrets
 import time
@@ -16,6 +19,9 @@ import httpx
 from cryptography.fernet import Fernet, InvalidToken
 
 from backend.core.config import settings
+from backend.core.lifecycle import runtime_resources
+
+logger = logging.getLogger("uvicorn.error")
 
 
 class OAuthError(ValueError):
@@ -56,6 +62,116 @@ class OAuthStateStore:
         if item is None or item.expires_at < time.time():
             return None
         return item
+
+
+def _run_sync_coro(coro):
+    """Executes an async coroutine synchronously, safely handling existing running event loops."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+class RedisOAuthStateStore:
+    """Distributed Redis-backed PKCE state store with TTL for multi-instance deployments."""
+
+    def __init__(self, redis_client=None, redis_url: str | None = None, ttl_seconds: int = 600):
+        self.ttl_seconds = ttl_seconds
+        self.redis = redis_client
+        self.redis_url = redis_url or settings.REDIS_URL
+        self._fallback = OAuthStateStore(ttl_seconds=ttl_seconds)
+
+    async def _client(self):
+        if self.redis is not None:
+            return self.redis, False
+        import redis.asyncio as aioredis
+        client = aioredis.from_url(self.redis_url, decode_responses=True, socket_connect_timeout=2.0)
+        return client, True
+
+    async def acreate(self, user_id: str, scopes: list[str]) -> OAuthState:
+        if not user_id or not scopes:
+            raise OAuthError("OAuth user and scopes are required")
+        state = secrets.token_urlsafe(32)
+        verifier = secrets.token_urlsafe(64)
+        item = OAuthState(state, user_id, verifier, tuple(dict.fromkeys(scopes)), time.time() + self.ttl_seconds)
+        data = {
+            "state": item.state,
+            "user_id": item.user_id,
+            "code_verifier": item.code_verifier,
+            "scopes": list(item.scopes),
+            "expires_at": item.expires_at,
+        }
+        try:
+            client, close = await self._client()
+            try:
+                await client.set(f"oauth:state:{state}", json.dumps(data), ex=self.ttl_seconds)
+            finally:
+                if close:
+                    await client.aclose()
+        except Exception as exc:
+            logger.warning("Redis OAuth state save failed; falling back to local memory: %s", exc)
+            self._fallback._items[state] = item
+        return item
+
+    def create(self, user_id: str, scopes: list[str]) -> OAuthState:
+        return _run_sync_coro(self.acreate(user_id, scopes))
+
+    async def aconsume(self, state: str, user_id: str) -> OAuthState:
+        try:
+            client, close = await self._client()
+            try:
+                raw = await client.getdel(f"oauth:state:{state}")
+            finally:
+                if close:
+                    await client.aclose()
+            if not raw:
+                return self._fallback.consume(state, user_id)
+            payload = json.loads(raw)
+            if payload.get("user_id") != user_id or payload.get("expires_at", 0) < time.time():
+                raise OAuthError("OAuth state is missing, expired, or bound to another user")
+            return OAuthState(
+                state=payload["state"],
+                user_id=payload["user_id"],
+                code_verifier=payload["code_verifier"],
+                scopes=tuple(payload.get("scopes", [])),
+                expires_at=payload.get("expires_at", 0),
+            )
+        except OAuthError:
+            raise
+        except Exception as exc:
+            logger.warning("Redis OAuth state consume failed; checking local memory fallback: %s", exc)
+            return self._fallback.consume(state, user_id)
+
+    def consume(self, state: str, user_id: str) -> OAuthState:
+        return _run_sync_coro(self.aconsume(state, user_id))
+
+    async def apeek(self, state: str) -> OAuthState | None:
+        try:
+            client, close = await self._client()
+            try:
+                raw = await client.get(f"oauth:state:{state}")
+            finally:
+                if close:
+                    await client.aclose()
+            if not raw:
+                return self._fallback.peek(state)
+            payload = json.loads(raw)
+            if payload.get("expires_at", 0) < time.time():
+                return None
+            return OAuthState(
+                state=payload["state"],
+                user_id=payload["user_id"],
+                code_verifier=payload["code_verifier"],
+                scopes=tuple(payload.get("scopes", [])),
+                expires_at=payload.get("expires_at", 0),
+            )
+        except Exception:
+            return self._fallback.peek(state)
+
+    def peek(self, state: str) -> OAuthState | None:
+        return _run_sync_coro(self.apeek(state))
 
 
 class TokenStore:
@@ -126,6 +242,109 @@ class SQLiteTokenStore(TokenStore):
     def delete(self, user_id: str) -> None:
         with sqlite3.connect(self.path) as connection:
             connection.execute(f"DELETE FROM {self.table_name} WHERE user_id = ?", (user_id,))
+
+    def scopes(self, user_id: str) -> frozenset[str]:
+        token = self.get(user_id) or {}
+        return frozenset(token.get("scopes", []))
+
+
+class PostgresTokenStore(TokenStore):
+    """PostgreSQL durable encrypted token store surviving container restarts."""
+
+    def __init__(self, dsn: str, encryption_key: str | None = None, *, table_name: str = "google_tokens"):
+        super().__init__(encryption_key)
+        if table_name not in {"google_tokens", "microsoft_tokens"}:
+            raise OAuthError("Token table name is not allowed")
+        # asyncpg requires postgresql:// or postgres:// URI scheme
+        self.dsn = dsn.replace("postgresql+asyncpg://", "postgresql://")
+        self.table_name = table_name
+        self._ensure_table()
+
+    async def _async_ensure_table(self):
+        import asyncpg
+        conn = await asyncpg.connect(self.dsn, timeout=5.0)
+        try:
+            await conn.execute(
+                f"CREATE TABLE IF NOT EXISTS {self.table_name} ("
+                f"user_id TEXT PRIMARY KEY, "
+                f"token BYTEA NOT NULL, "
+                f"updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP"
+                f")"
+            )
+        finally:
+            await conn.close()
+
+    def _ensure_table(self):
+        try:
+            _run_sync_coro(self._async_ensure_table())
+        except Exception as exc:
+            logger.warning("Could not ensure PostgreSQL token table: %s", exc)
+
+    async def aput(self, user_id: str, token: dict) -> None:
+        super().put(user_id, token)
+        encrypted = self._items[user_id]
+        import asyncpg
+        conn = await asyncpg.connect(self.dsn, timeout=5.0)
+        try:
+            await conn.execute(
+                f"INSERT INTO {self.table_name}(user_id, token, updated_at) "
+                f"VALUES ($1, $2, CURRENT_TIMESTAMP) "
+                f"ON CONFLICT (user_id) DO UPDATE SET token = EXCLUDED.token, updated_at = CURRENT_TIMESTAMP",
+                user_id, encrypted,
+            )
+        finally:
+            await conn.close()
+
+    def put(self, user_id: str, token: dict) -> None:
+        try:
+            _run_sync_coro(self.aput(user_id, token))
+        except Exception as exc:
+            super().put(user_id, token)
+            logger.error("Failed to persist token to PostgreSQL: %s", exc)
+
+    async def aget(self, user_id: str) -> dict | None:
+        import asyncpg
+        conn = await asyncpg.connect(self.dsn, timeout=5.0)
+        try:
+            row = await conn.fetchrow(
+                f"SELECT token FROM {self.table_name} WHERE user_id = $1",
+                user_id,
+            )
+        finally:
+            await conn.close()
+        if row is None:
+            return None
+        encrypted = row["token"]
+        try:
+            value = json.loads(self._fernet.decrypt(encrypted).decode())
+        except (InvalidToken, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise OAuthError("Stored Google token could not be decrypted") from exc
+        return value if isinstance(value, dict) else None
+
+    def get(self, user_id: str) -> dict | None:
+        try:
+            return _run_sync_coro(self.aget(user_id))
+        except Exception:
+            return super().get(user_id)
+
+    async def adelete(self, user_id: str) -> None:
+        super().delete(user_id)
+        import asyncpg
+        conn = await asyncpg.connect(self.dsn, timeout=5.0)
+        try:
+            await conn.execute(
+                f"DELETE FROM {self.table_name} WHERE user_id = $1",
+                user_id,
+            )
+        finally:
+            await conn.close()
+
+    def delete(self, user_id: str) -> None:
+        try:
+            _run_sync_coro(self.adelete(user_id))
+        except Exception as exc:
+            super().delete(user_id)
+            logger.error("Failed to delete token from PostgreSQL: %s", exc)
 
     def scopes(self, user_id: str) -> frozenset[str]:
         token = self.get(user_id) or {}
@@ -215,5 +434,13 @@ _default_service: GoogleOAuthService | None = None
 def get_default_google_oauth_service() -> GoogleOAuthService:
     global _default_service
     if _default_service is None:
-        _default_service = GoogleOAuthService(token_store=SQLiteTokenStore(settings.GOOGLE_TOKEN_DB_PATH, settings.GOOGLE_OAUTH_ENCRYPTION_KEY or None))
+        state_store = None
+        token_store = None
+        if settings.REQUIRE_EXTERNAL_SERVICES or settings.MEMORY_REDIS_REQUIRED:
+            state_store = RedisOAuthStateStore(redis_client=getattr(runtime_resources, "redis", None))
+        if settings.REQUIRE_EXTERNAL_SERVICES and settings.POSTGRES_DSN:
+            token_store = PostgresTokenStore(settings.POSTGRES_DSN, settings.GOOGLE_OAUTH_ENCRYPTION_KEY or None)
+        else:
+            token_store = SQLiteTokenStore(settings.GOOGLE_TOKEN_DB_PATH, settings.GOOGLE_OAUTH_ENCRYPTION_KEY or None)
+        _default_service = GoogleOAuthService(state_store=state_store, token_store=token_store)
     return _default_service
