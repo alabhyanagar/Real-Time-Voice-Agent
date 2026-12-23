@@ -68,6 +68,16 @@ class ToolConfirmationResponseEvent(EventEnvelope):
     confirmation_id: str = Field(min_length=1)
     approved: bool
 
+
+class UserTextEvent(EventEnvelope):
+    type: Literal["user_text"] = "user_text"
+    text: str = Field(min_length=1, max_length=4_000)
+
+class HelloAckEvent(EventEnvelope):
+    type: Literal["hello_ack"] = "hello_ack"
+    resumed: bool = False
+    server_version: str = "1.0.0"
+
 class ReadyEvent(EventEnvelope):
     type: Literal["ready"] = "ready"
     server_version: str
@@ -78,11 +88,15 @@ class StateEvent(EventEnvelope):
     state: Literal["idle", "listening", "processing", "speaking", "cancelling", "error"]
 
 class TranscriptEvent(EventEnvelope):
+    # Streaming text must keep its leading/trailing spaces; the base
+    # model's str_strip_whitespace would glue words together client-side.
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=False)
     type: Literal["transcript"] = "transcript"
     text: str
     is_final: bool = False
 
 class ResponseTextDeltaEvent(EventEnvelope):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=False)
     type: Literal["response_text_delta"] = "response_text_delta"
     text: str
     is_final: bool = False
@@ -109,6 +123,9 @@ class ToolConfirmationEvent(EventEnvelope):
     tool_name: str
     confirmation_id: str
     prompt: str
+    action: str = ""
+    details: list[dict[str, str]] = Field(default_factory=list)
+    spoken_prompt: str = ""
 
 class UiCardEvent(EventEnvelope):
     type: Literal["ui_card"] = "ui_card"
@@ -125,7 +142,7 @@ class TelemetryEvent(EventEnvelope):
     type: Literal["telemetry"] = "telemetry"
     measurements: dict[str, float | int] = Field(default_factory=dict)
 
-_CLIENT = (HelloEvent, AudioFormatEvent, AudioFrameMetadata, CancelEvent, FlushEvent, FlushAckEvent, ResumeEvent, PingEvent, ClientMetricsEvent, ToolConfirmationResponseEvent)
-_SERVER = (ReadyEvent, StateEvent, TranscriptEvent, ResponseTextDeltaEvent, AudioStartEvent, AudioEndEvent, AudioFlushEvent, ToolStatusEvent, ToolConfirmationEvent, UiCardEvent, ErrorEvent, TelemetryEvent, PongEvent)
+_CLIENT = (HelloEvent, AudioFormatEvent, AudioFrameMetadata, CancelEvent, FlushEvent, FlushAckEvent, ResumeEvent, PingEvent, ClientMetricsEvent, ToolConfirmationResponseEvent, UserTextEvent)
+_SERVER = (HelloAckEvent, ReadyEvent, StateEvent, TranscriptEvent, ResponseTextDeltaEvent, AudioStartEvent, AudioEndEvent, AudioFlushEvent, ToolStatusEvent, ToolConfirmationEvent, UiCardEvent, ErrorEvent, TelemetryEvent, PongEvent)
 ClientEvent = Annotated[Union[_CLIENT], Field(discriminator="type")]
 ServerEvent = Annotated[Union[_SERVER], Field(discriminator="type")]

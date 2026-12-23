@@ -6,6 +6,8 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
+from .confirmation_summary import summarize_confirmation
+
 
 class ConfirmationRequest(BaseModel):
     confirmation_id: str = Field(min_length=1)
@@ -13,6 +15,9 @@ class ConfirmationRequest(BaseModel):
     prompt: str = Field(min_length=1)
     call_id: str = Field(min_length=1)
     expires_at: float
+    action: str = ""
+    details: list[dict[str, str]] = Field(default_factory=list)
+    spoken_prompt: str = ""
 
 
 @dataclass
@@ -29,7 +34,7 @@ class ApprovalStore:
         self._pending: dict[str, _PendingApproval] = {}
         self._lock = asyncio.Lock()
 
-    async def create(self, tool_name: str, call_id: str, arguments: dict, user_id: str, idempotency_key: str | None = None) -> ConfirmationRequest:
+    async def create(self, tool_name: str, call_id: str, arguments: dict, user_id: str, idempotency_key: str | None = None, display_arguments: dict | None = None) -> ConfirmationRequest:
         # LangGraph re-enters an interrupted node when it resumes.  Reusing an
         # existing approval keeps that replay from producing a second prompt.
         async with self._lock:
@@ -42,12 +47,16 @@ class ApprovalStore:
                 ):
                     return pending.request
         confirmation_id = str(uuid4())
+        summary = summarize_confirmation(tool_name, display_arguments if display_arguments is not None else arguments)
         request = ConfirmationRequest(
             confirmation_id=confirmation_id,
             tool_name=tool_name,
             call_id=call_id,
-            prompt=f"Allow the assistant to run '{tool_name}'?",
+            prompt=summary["prompt"],
             expires_at=time.time() + self.ttl_seconds,
+            action=summary["action"],
+            details=summary["details"],
+            spoken_prompt=summary["spoken_prompt"],
         )
         async with self._lock:
             self._pending[confirmation_id] = _PendingApproval(request, dict(arguments), user_id, idempotency_key)

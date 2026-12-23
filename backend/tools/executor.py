@@ -45,6 +45,49 @@ class ToolExecutor:
             window.append(now)
             return True
 
+    async def _display_arguments(self, request: ToolCallRequest, context: ToolContext) -> dict:
+        """Arguments as the user should see them: resolved, side-effect free.
+
+        "myself" becomes the connected address when resolvable (read-only
+        profile lookup, short timeout); spoken filenames are normalized.
+        Execution still uses the original arguments.
+        """
+        display = dict(request.arguments)
+        try:
+            from .workspace_tools import normalize_spoken_filename
+            for key in ("relative_path", "source_path", "destination_path", "filename_or_source_id"):
+                if isinstance(display.get(key), str):
+                    display[key] = normalize_spoken_filename(display[key])
+        except Exception:
+            pass
+        recipients = [display.get(k) for k in ("to", "cc", "bcc")]
+        attendees = display.get("attendees") or []
+        self_words = {"me", "myself", "self", "my email", "my email address", "i", "mine"}
+        needs_self = any(isinstance(v, str) and v.strip().lower() in self_words for v in recipients) or any(
+            isinstance(v, str) and v.strip().lower() in self_words for v in attendees
+        )
+        if needs_self and request.tool_name.startswith(("google_", "graph_")):
+            try:
+                from .google_tools import GoogleWorkspaceService
+                token = current_tool_context.set(context)
+                try:
+                    email = await asyncio.wait_for(
+                        asyncio.to_thread(lambda: GoogleWorkspaceService()._self_email_address()), timeout=3.0
+                    )
+                finally:
+                    current_tool_context.reset(token)
+                for key in ("to", "cc", "bcc"):
+                    if isinstance(display.get(key), str) and display[key].strip().lower() in self_words:
+                        display[key] = f"{email} (yourself)"
+                if attendees:
+                    display["attendees"] = [
+                        f"{email} (yourself)" if isinstance(v, str) and v.strip().lower() in self_words else v
+                        for v in attendees
+                    ]
+            except Exception:
+                pass  # unresolved: prompt shows "myself" as given
+        return display
+
     async def _emit(self, payload: dict) -> None:
         if self.on_status:
             await self.on_status(payload)
@@ -97,11 +140,15 @@ class ToolExecutor:
                     status="confirmation_required",
                     confirmation_id=confirmation.confirmation_id,
                     error_message=confirmation.prompt,
+                    confirmation_action=confirmation.action,
+                    confirmation_details=confirmation.details,
+                    confirmation_spoken_prompt=confirmation.spoken_prompt,
                 )
-            confirmation = await self.approvals.create(request.tool_name, request.call_id, request.arguments, context.user_id, request.idempotency_key)
+            display = await self._display_arguments(request, context)
+            confirmation = await self.approvals.create(request.tool_name, request.call_id, request.arguments, context.user_id, request.idempotency_key, display_arguments=display)
             audit = await self._audit(request, context, "confirmation_required", detail=confirmation.prompt)
-            await self._emit({"tool_name": request.tool_name, "call_id": request.call_id, "status": "confirmation_required", "prompt": confirmation.prompt, "confirmation_id": confirmation.confirmation_id})
-            return ToolResult(tool_name=request.tool_name, call_id=request.call_id, status="confirmation_required", confirmation_id=confirmation.confirmation_id, error_message=confirmation.prompt, audit_id=audit.audit_id)
+            await self._emit({"tool_name": request.tool_name, "call_id": request.call_id, "status": "confirmation_required", "prompt": confirmation.prompt, "confirmation_id": confirmation.confirmation_id, "action": confirmation.action, "details": confirmation.details, "spoken_prompt": confirmation.spoken_prompt})
+            return ToolResult(tool_name=request.tool_name, call_id=request.call_id, status="confirmation_required", confirmation_id=confirmation.confirmation_id, error_message=confirmation.prompt, audit_id=audit.audit_id, confirmation_action=confirmation.action, confirmation_details=confirmation.details, confirmation_spoken_prompt=confirmation.spoken_prompt)
 
         if request.idempotency_key and request.idempotency_key in self._idempotent_results:
             return self._idempotent_results[request.idempotency_key]
@@ -121,7 +168,7 @@ class ToolExecutor:
         except asyncio.CancelledError:
             await self._audit(request, context, "cancelled", duration_ms=int((time.monotonic() - started) * 1000))
             raise
-        except TimeoutError:
+        except (TimeoutError, asyncio.TimeoutError):
             audit = await self._audit(request, context, "failed", detail="Tool timed out", duration_ms=int((time.monotonic() - started) * 1000))
             await self._emit({"tool_name": request.tool_name, "call_id": request.call_id, "status": "failed", "detail": "Tool timed out"})
             return ToolResult(tool_name=request.tool_name, call_id=request.call_id, status="failed", error_code="TOOL_TIMEOUT", error_message="Tool timed out", retryable=True, audit_id=audit.audit_id)
@@ -136,7 +183,7 @@ class ToolExecutor:
         result = ToolResult(tool_name=request.tool_name, call_id=request.call_id, status="success", output=output, audit_id=audit.audit_id)
         if request.idempotency_key:
             self._idempotent_results[request.idempotency_key] = result
-        await self._emit({"tool_name": request.tool_name, "call_id": request.call_id, "status": "completed"})
+        await self._emit({"tool_name": request.tool_name, "call_id": request.call_id, "status": "completed", "output": output})
         return result
 
     async def execute_confirmation(self, confirmation_id: str, context: ToolContext) -> ToolResult:

@@ -25,6 +25,7 @@ class ToolContext(BaseModel):
     turn_id: str = Field(min_length=1)
     generation_id: str = Field(min_length=1)
     client_type: str = "web"
+    tenant_id: str = ""
     granted_scopes: frozenset[str] = frozenset()
 
 
@@ -40,6 +41,9 @@ class ToolResult(BaseModel):
     retryable: bool = False
     confirmation_id: str | None = None
     audit_id: str | None = None
+    confirmation_action: str | None = None
+    confirmation_details: list[dict[str, str]] = Field(default_factory=list)
+    confirmation_spoken_prompt: str | None = None
 
 
 class PolicyDecision(BaseModel):
