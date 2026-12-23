@@ -35,6 +35,12 @@ class Settings(BaseSettings):
     LLM_MODEL: Optional[str] = None
     LLM_BASE_URL: Optional[str] = None
     STT_PROVIDER: Literal["deepgram"] = "deepgram"
+    # Deepgram Flux keyterm prompting: comma-separated names/places/terms
+    # to bias recognition (e.g. "YourName,YourCity"). Plain terms only.
+    STT_KEYTERMS: str = ""
+    # Flux multilingual language hints (comma-separated). en+hi preserves
+    # Hindi code-switching while biasing Indian-English names/places.
+    STT_LANGUAGE_HINTS: str = "en,hi"
     TTS_PROVIDER: Literal["elevenlabs", "deepgram"] = "elevenlabs"
 
     # Existing Groq configuration retained for backwards compatibility.
@@ -58,7 +64,11 @@ class Settings(BaseSettings):
     PROVIDER_MAX_RETRIES: int = 1
     # Hard ceiling for one provider-backed turn stage (LLM stream idle gap,
     # one TTS sentence). A turn must fail visibly instead of hanging.
-    PROVIDER_TURN_TIMEOUT_SECONDS: float = 30.0
+    # Idle gap allowed between LLM stream chunks. Tool execution and
+    # reasoning models can legitimately produce nothing for >30s.
+    PROVIDER_TURN_TIMEOUT_SECONDS: float = 60.0
+    # Absolute ceiling for one LLM turn regardless of chunk activity.
+    PROVIDER_TURN_TOTAL_TIMEOUT_SECONDS: float = 180.0
 
     # WebSocket and audio limits. Enforcement will be added in later steps.
     ALLOWED_ORIGINS: List[str] = Field(
@@ -93,7 +103,9 @@ class Settings(BaseSettings):
     RAG_MAX_DOCUMENT_BYTES: int = 10_000_000
     RAG_CHUNK_SIZE: int = 900
     RAG_CHUNK_OVERLAP: int = 120
-    RAG_TOP_K: int = 5
+    RAG_TOP_K: int = 3
+    RAG_CONTEXT_MAX_CHARS: int = 2400
+    USER_TIMEZONE: str = "Asia/Kolkata"
 
     # Authentication and policy configuration. Enforcement is intentionally
     # deferred to the gateway-hardening step.
@@ -104,13 +116,17 @@ class Settings(BaseSettings):
     JWT_EXPIRE_SECONDS: int = 3600
     REQUIRE_EXTERNAL_SERVICES: bool = False
     QUOTA_ENABLED: bool = True
-    QUOTA_MAX_TURNS_PER_DAY: int = 50
-    QUOTA_MAX_VOICE_MINUTES_PER_DAY: float = 20.0
-    QUOTA_MAX_SEARCHES_PER_DAY: int = 15
+    # Local/dev default is unlimited (0). Hosted deployments set a cap,
+    # e.g. QUOTA_DAILY_TURNS=50. QUOTA_DAILY_TURNS takes precedence over
+    # the legacy QUOTA_MAX_TURNS_PER_DAY name.
+    QUOTA_DAILY_TURNS: Optional[int] = None
+    QUOTA_MAX_TURNS_PER_DAY: int = 0
+    QUOTA_MAX_VOICE_MINUTES_PER_DAY: float = 0.0
+    QUOTA_MAX_SEARCHES_PER_DAY: int = 0
     TOOL_EXECUTION_TIMEOUT_SECONDS: float = 15.0
     MAX_TOOL_CALLS_PER_TURN: int = 4
     TOOLS_ENABLED: bool = False
-    TOOL_GROUPS: List[str] = Field(default_factory=lambda: ["safe", "web", "workspace", "google"])
+    TOOL_GROUPS: List[str] = Field(default_factory=lambda: ["safe", "knowledge", "web", "workspace", "google"])
     CORE_TOOLS_ONLY: bool = True
     WORKSPACE_ROOTS: List[str] = Field(default_factory=list)
     WORKSPACE_MAX_LIST_RESULTS: int = 100
@@ -208,6 +224,10 @@ class Settings(BaseSettings):
         if self.PROVIDER_CONNECT_TIMEOUT_SECONDS <= 0 or self.PROVIDER_READ_TIMEOUT_SECONDS <= 0 or self.PROVIDER_TURN_TIMEOUT_SECONDS <= 0:
             raise ValueError("Provider timeouts must be positive")
 
+        if (self.QUOTA_DAILY_TURNS is not None and self.QUOTA_DAILY_TURNS < 0) or self.QUOTA_MAX_TURNS_PER_DAY < 0 or self.QUOTA_MAX_VOICE_MINUTES_PER_DAY < 0 or self.QUOTA_MAX_SEARCHES_PER_DAY < 0:
+            raise ValueError("Quota limits cannot be negative; use 0 for unlimited")
+        if self.RAG_CONTEXT_MAX_CHARS <= 0:
+            raise ValueError("RAG_CONTEXT_MAX_CHARS must be positive")
         if not 0.0 <= self.RAG_MIN_SCORE <= 1.0:
             raise ValueError("RAG_MIN_SCORE must be between 0 and 1")
 

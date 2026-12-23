@@ -5,7 +5,8 @@ from typing import Sequence
 
 from langchain_core.tools import BaseTool
 
-from .safe_tools import calculate, get_current_time
+from .safe_tools import calculate, get_current_time, time_difference
+from .knowledge_tools import knowledge_base_delete, knowledge_base_list
 from .schemas import ToolRisk
 from .web_tools import get_weather, web_extract_facts, web_fetch, web_search, web_summarize
 from .google_tools import (
@@ -18,6 +19,7 @@ from .google_tools import (
     GMAIL_COMPOSE_SCOPE,
     GMAIL_READ_SCOPE,
     GMAIL_SEND_SCOPE,
+    google_account_profile,
     google_calendar_cancel,
     google_calendar_create,
     google_calendar_draft,
@@ -94,6 +96,9 @@ class ToolRegistry:
     CORE_TOOL_NAMES = frozenset({
         "calculate",
         "get_current_time",
+        "time_difference",
+        "knowledge_base_list",
+        "knowledge_base_delete",
         "web_search",
         "web_fetch",
         "get_weather",
@@ -102,12 +107,16 @@ class ToolRegistry:
         "workspace_read_file",
         "workspace_create_file",
         "workspace_apply_patch",
+        "workspace_delete_file",
         "google_gmail_search",
         "google_gmail_read",
         "google_gmail_send",
         "google_calendar_list",
         "google_calendar_create",
+        "google_calendar_update",
+        "google_calendar_cancel",
         "google_contacts_search",
+        "google_account_profile",
         "sms_send",
         "call_place",
     })
@@ -121,6 +130,9 @@ class ToolRegistry:
         all_definitions = tuple(definitions or (
             ToolDefinition(calculate, group="safe"),
             ToolDefinition(get_current_time, group="safe"),
+            ToolDefinition(time_difference, group="safe"),
+            ToolDefinition(knowledge_base_list, group="knowledge"),
+            ToolDefinition(knowledge_base_delete, risk_level="high", requires_confirmation=True, group="knowledge"),
             ToolDefinition(workspace_list_files, timeout_seconds=10.0, group="workspace"),
             ToolDefinition(workspace_search, timeout_seconds=15.0, group="workspace"),
             ToolDefinition(workspace_read_file, timeout_seconds=10.0, group="workspace"),
@@ -142,6 +154,7 @@ class ToolRegistry:
             ToolDefinition(google_gmail_read, required_scopes=(GMAIL_READ_SCOPE,), timeout_seconds=15.0, rate_limit=30, group="google"),
             ToolDefinition(google_gmail_summarize, required_scopes=(GMAIL_READ_SCOPE,), timeout_seconds=15.0, rate_limit=20, group="google"),
             ToolDefinition(google_calendar_list, required_scopes=(CALENDAR_READ_SCOPE,), timeout_seconds=15.0, rate_limit=30, group="google"),
+            ToolDefinition(google_account_profile, timeout_seconds=15.0, rate_limit=30, group="google"),
             ToolDefinition(google_contacts_search, timeout_seconds=15.0, rate_limit=30, group="google"),
             ToolDefinition(google_calendar_freebusy, required_scopes=(CALENDAR_FREEBUSY_SCOPE,), timeout_seconds=15.0, rate_limit=30, group="google"),
             ToolDefinition(google_calendar_draft, risk_level="medium", requires_confirmation=True, required_scopes=(CALENDAR_EVENTS_SCOPE,), timeout_seconds=10.0, rate_limit=20, group="google"),
@@ -205,3 +218,39 @@ class ToolRegistry:
             if definition.tool.name == name:
                 return definition
         raise KeyError(f"Tool is not registered: {name}")
+
+
+# --- Intent-based tool subsetting (rate-limit footprint) -------------------
+# Binding all core tools every turn costs ~2.2k schema tokens per LLM call;
+# on Groq's 8k TPM tier a couple of tool turns exhaust the minute. Bind only
+# the groups the recent conversation actually mentions. Safe + knowledge-base
+# tools are always present; ambiguous follow-ups keep groups named by recent
+# tool calls/messages. Executor still enforces policy for every definition.
+_ALWAYS = {"calculate", "get_current_time", "time_difference",
+           "knowledge_base_list", "knowledge_base_delete"}
+_INTENT_GROUPS = (
+    (("knowledge base", "knowledge-base", "document", "uploaded", "upload", "file"), {"knowledge_base_list", "knowledge_base_delete"}),
+    (("email", "gmail", "inbox", "mail", "send it", "reply"), {"google_gmail_search", "google_gmail_read", "google_gmail_send", "google_contacts_search", "google_account_profile"}),
+    (("calendar", "event", "meeting", "schedule", "appointment", "tomorrow", "reschedule", "cancel"), {"google_calendar_list", "google_calendar_create", "google_calendar_update", "google_calendar_cancel", "google_contacts_search"}),
+    (("contact", "phone number", "address of"), {"google_contacts_search", "google_account_profile"}),
+    (("workspace", "codebase", "demo_workspace", "demo workspace", "file", "folder", "document in my", "notes.txt", ".md", ".txt", "delete", "remove"), {"workspace_list_files", "workspace_search", "workspace_read_file", "workspace_create_file", "workspace_apply_patch", "workspace_delete_file"}),
+    (("weather", "temperature", "rain"), {"get_weather", "web_search"}),
+    (("search", "news", "latest", "who is", "what is the", "look up", "website", "url", "http"), {"web_search", "web_fetch"}),
+    (("call", "sms", "text message", "phone"), {"call_place", "sms_send", "google_contacts_search"}),
+    (("my gmail", "my email address", "connected account"), {"google_account_profile"}),
+)
+
+
+def select_tool_names(recent_text: str, available: set[str]) -> set[str]:
+    """Tool names to bind for a turn, from recent conversation text."""
+    text = f" {recent_text.lower()} "
+    selected = set(_ALWAYS)
+    for keywords, names in _INTENT_GROUPS:
+        if any(keyword in text for keyword in keywords):
+            selected |= names
+    # Tool names already used this conversation keep their group available
+    # for follow-ups like "list them" / "send it to him".
+    for name in available:
+        if name in text:
+            selected.add(name)
+    return selected & available

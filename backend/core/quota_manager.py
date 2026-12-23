@@ -89,12 +89,25 @@ class QuotaManager:
             return False, message
         return True, ""
 
+    @staticmethod
+    def _turn_limit() -> int:
+        daily = getattr(settings, "QUOTA_DAILY_TURNS", None)
+        if isinstance(daily, int) and not isinstance(daily, bool):
+            return daily
+        legacy = getattr(settings, "QUOTA_MAX_TURNS_PER_DAY", 0)
+        return int(legacy) if isinstance(legacy, (int, float)) else 0
+
     async def check_turn(self, user_id: str) -> tuple[bool, str]:
-        """Check if user has remaining turns today and increment if allowed."""
+        """Check if user has remaining turns today and increment if allowed.
+
+        A limit of 0 means unlimited (the local/dev default).
+        """
         if not settings.QUOTA_ENABLED or not user_id:
             return True, ""
+        limit = self._turn_limit()
+        if limit <= 0:
+            return True, ""
         key = f"quota:{user_id}:{self._today_str()}:turns"
-        limit = settings.QUOTA_MAX_TURNS_PER_DAY
         return await self._check(
             key, 1, limit,
             f"Daily turn limit of {limit} turns reached. Please try again tomorrow.",
@@ -104,8 +117,10 @@ class QuotaManager:
         """Report whether a turn would be allowed, without counting it."""
         if not settings.QUOTA_ENABLED or not user_id:
             return True, ""
+        limit = self._turn_limit()
+        if limit <= 0:
+            return True, ""
         key = f"quota:{user_id}:{self._today_str()}:turns"
-        limit = settings.QUOTA_MAX_TURNS_PER_DAY
         if await self._peek(key) >= limit:
             return False, f"Daily turn limit of {limit} turns reached. Please try again tomorrow."
         return True, ""
@@ -121,8 +136,10 @@ class QuotaManager:
         """Check if user has remaining web searches today and increment if allowed."""
         if not settings.QUOTA_ENABLED or not user_id:
             return True, ""
-        key = f"quota:{user_id}:{self._today_str()}:searches"
         limit = settings.QUOTA_MAX_SEARCHES_PER_DAY
+        if limit <= 0:
+            return True, ""
+        key = f"quota:{user_id}:{self._today_str()}:searches"
         return await self._check(
             key, 1, limit,
             f"Daily web search limit of {limit} queries reached. Please try again tomorrow.",
@@ -131,6 +148,8 @@ class QuotaManager:
     async def check_voice_duration(self, user_id: str, duration_seconds: float) -> tuple[bool, str]:
         """Check if user has remaining voice minutes today."""
         if not settings.QUOTA_ENABLED or not user_id or duration_seconds <= 0:
+            return True, ""
+        if settings.QUOTA_MAX_VOICE_MINUTES_PER_DAY <= 0:
             return True, ""
         key = f"quota:{user_id}:{self._today_str()}:voice_sec"
         limit_seconds = settings.QUOTA_MAX_VOICE_MINUTES_PER_DAY * 60.0

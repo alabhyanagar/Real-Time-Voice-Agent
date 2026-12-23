@@ -203,11 +203,16 @@ async def audio_websocket_endpoint(websocket: WebSocket):
             if message.get("type") == "websocket.disconnect":
                 break
 
-            if not await rate_limiter.allow_message_async(rate_limit_id):
+            # Audio frames are exempt from the control-message rate limit:
+            # the browser sends metadata+binary every 20 ms (200 msg/s),
+            # which alone exhausts a 12,000/min limit in ~60 s and killed
+            # live voice sessions. Frame size is bounded separately below.
+            _is_audio_meta = "text" in message and '"audio_frame"' in str(message.get("text", ""))[:64]
+            if "bytes" not in message and not _is_audio_meta and not await rate_limiter.allow_message_async(rate_limit_id):
                 await _send_error(websocket, session_id, "RATE_LIMITED", "WebSocket message rate exceeded", retryable=True)
                 await websocket.close(code=status.WS_1013_TRY_AGAIN_LATER)
                 break
-            
+
             if "bytes" in message:
                 audio_chunk = message["bytes"]
                 if not isinstance(audio_chunk, bytes):
@@ -253,7 +258,7 @@ async def audio_websocket_endpoint(websocket: WebSocket):
                         )
                         continue
                     if (
-                        event.type not in {"hello", "audio_format", "ping", "audio_frame", "cancel", "flush", "tool_confirmation_response", "user_text"}
+                        event.type not in {"hello", "audio_format", "ping", "audio_frame", "cancel", "flush", "tool_confirmation_response", "user_text", "client_metrics"}
                         and event.generation_id
                         and event.generation_id != websocket.scope["voice_generation_id"]
                     ):
@@ -324,6 +329,15 @@ async def audio_websocket_endpoint(websocket: WebSocket):
                         task.add_done_callback(orchestrator._confirmation_tasks.discard)
                     elif isinstance(event, UserTextEvent):
                         await orchestrator.handle_text_input(event.text)
+                    elif event.type == "client_metrics":
+                        # Browser mic diagnostics (track label/settings,
+                        # silence detection). Log-only; never affects the
+                        # turn. Values are bounded by the message size cap.
+                        logger.info(
+                            "Client metrics session=%s %s",
+                            session_id,
+                            {k: str(v)[:160] for k, v in list(event.metrics.items())[:20]},
+                        )
                 except (ValueError, json.JSONDecodeError) as protocol_error:
                     # One malformed message must not kill the session or leak
                     # internal validation details to the user.

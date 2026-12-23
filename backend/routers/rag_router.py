@@ -68,6 +68,15 @@ async def upload_document(request: Request, document: DocumentUpload):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.get("/documents")
+async def list_documents(request: Request):
+    claims = _claims(request)
+    documents = await get_default_retriever().store.list_sources(
+        user_id=str(claims["sub"]), tenant_id=_tenant(claims),
+    )
+    return {"documents": documents, "count": len(documents)}
+
+
 @router.post("/query")
 async def query_documents(request: Request, query: RetrievalQuery):
     claims = _claims(request)

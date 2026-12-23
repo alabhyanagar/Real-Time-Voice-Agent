@@ -67,7 +67,10 @@ class STTService:
         future = asyncio.run_coroutine_threadsafe(
             self.on_transcript_callback(text, is_final), loop
         )
-        future.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+        def _log_failure(f):
+            if not f.cancelled() and f.exception() is not None:
+                logger.error("Transcript handling failed: %s", f.exception())
+        future.add_done_callback(_log_failure)
 
     def reset_turn(self) -> None:
         self._current_transcript = ""
@@ -107,14 +110,21 @@ class STTService:
     def _run_listener(self):
         """Worker thread running Deepgram live WebSocket listener."""
         try:
-            with self.client.listen.v2.connect(
+            keyterms = [t.strip() for t in str(getattr(settings, "STT_KEYTERMS", "") or "").split(",") if t.strip()]
+            hints = [h.strip() for h in str(getattr(settings, "STT_LANGUAGE_HINTS", "en,hi") or "").split(",") if h.strip()] or ["en"]
+            connect_kwargs = dict(
                 model="flux-general-multi",
-                language_hint=["en"],
+                language_hint=hints,
                 eot_threshold=0.8,
                 eot_timeout_ms=5000,
                 encoding="linear16",
                 sample_rate=16000,
-            ) as connection:
+            )
+            if keyterms:
+                # Repeated keyterm params; plain terms, no weights.
+                connect_kwargs["keyterm"] = keyterms
+                logger.info("Deepgram keyterm prompting enabled for %d term(s).", len(keyterms))
+            with self.client.listen.v2.connect(**connect_kwargs) as connection:
                 self._set_connection(connection)
 
                 def on_open(_):
@@ -139,20 +149,20 @@ class STTService:
                         transcript = _get_attr(result, "transcript")
 
                         if event == "StartOfTurn":
-                            logger.debug(f"--- StartOfTurn (Turn {turn_index}) ---")
+                            logger.info("Deepgram StartOfTurn (turn %s)", turn_index)
                             self._current_transcript = ""
 
                         if transcript:
                             self._current_transcript = transcript
                             is_final = (event == "EndOfTurn")
-                            logger.debug(f"STT Transcript [Final: {is_final}, Event: {event}]: {transcript}")
+                            logger.info("Deepgram transcript event=%s final=%s: %r", event, is_final, transcript[:120])
                             
                             loop = self._loop
                             if loop and loop.is_running() and not loop.is_closed():
                                 self._submit_callback(transcript, is_final)
 
                         if event == "EndOfTurn":
-                            logger.debug(f"--- EndOfTurn (Turn {turn_index}, Confidence: {eot_confidence}) ---")
+                            logger.info("Deepgram EndOfTurn (turn %s, confidence %s)", turn_index, eot_confidence)
                             # If transcript was not in this message but accumulated earlier
                             if not transcript and self._current_transcript:
                                 loop = self._loop

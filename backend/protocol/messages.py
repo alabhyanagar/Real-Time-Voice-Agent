@@ -88,11 +88,15 @@ class StateEvent(EventEnvelope):
     state: Literal["idle", "listening", "processing", "speaking", "cancelling", "error"]
 
 class TranscriptEvent(EventEnvelope):
+    # Streaming text must keep its leading/trailing spaces; the base
+    # model's str_strip_whitespace would glue words together client-side.
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=False)
     type: Literal["transcript"] = "transcript"
     text: str
     is_final: bool = False
 
 class ResponseTextDeltaEvent(EventEnvelope):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=False)
     type: Literal["response_text_delta"] = "response_text_delta"
     text: str
     is_final: bool = False

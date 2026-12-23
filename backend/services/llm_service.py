@@ -1,6 +1,8 @@
 """Streaming LLM service backed by LangChain and a LangGraph boundary."""
 import asyncio
 import logging
+import math
+import re
 from collections.abc import AsyncGenerator
 from backend.core.config import settings
 from backend.agent.graph import VoiceAgentGraph
@@ -48,8 +50,33 @@ def effective_tool_groups(config=settings) -> list[str]:
             continue
         if normalized == "telephony" and not has_telephony:
             continue
-        groups.append(normalized)
+        if normalized not in groups:
+            groups.append(normalized)
+    # Safe + knowledge-base tools have no external dependency and are named
+    # in the system prompt; always register them even if a stale .env
+    # TOOL_GROUPS predates the knowledge group (else the model calls
+    # knowledge_base_list, which is not in request.tools, and the turn dies).
+    for always in ("safe", "knowledge"):
+        if always not in groups:
+            groups.append(always)
     return groups
+
+
+def parse_retry_after_seconds(error_text: str, default: float = 2.0) -> float:
+    """Extract provider retry-after hint (e.g. Groq 'try again in 23.5s')."""
+    text = str(error_text or "")
+    match = re.search(r"try again in\s*([0-9]+(?:\.[0-9]+)?)\s*(ms|s|sec|seconds|m|min|minutes)?", text, re.I)
+    if not match:
+        match = re.search(r"retry[-_ ]?after[^0-9]*([0-9]+(?:\.[0-9]+)?)", text, re.I)
+    if not match:
+        return default
+    value = float(match.group(1))
+    unit = (match.group(2) or "s").lower() if match.lastindex and match.lastindex >= 2 else "s"
+    if unit == "ms":
+        value /= 1000.0
+    elif unit.startswith("m"):
+        value *= 60.0
+    return max(0.5, min(value, 300.0))
 
 
 class LLMService:
@@ -62,6 +89,7 @@ class LLMService:
             core_only=getattr(settings, "CORE_TOOLS_ONLY", True),
         )
         self.tools_enabled = False
+        self._rate_limited_until = 0.0  # monotonic cooldown gate
         self.graph = VoiceAgentGraph(self.model)
         if settings.TOOLS_ENABLED and self.model is not None:
             try:
@@ -81,7 +109,7 @@ class LLMService:
         """True when a real LLM model is available (not the canned reply)."""
         return self.model is not None
 
-    async def _raw_stream(self, conversation_history, *, session_id, user_id, turn_id, generation_id, granted_scopes, retrieved_context):
+    async def _raw_stream(self, conversation_history, *, session_id, user_id, turn_id, generation_id, granted_scopes, retrieved_context, tenant_id=""):
         if self.tools_enabled:
             state = make_initial_state(
                 conversation_history,
@@ -97,6 +125,7 @@ class LLMService:
                 user_id=user_id,
                 turn_id=turn_id,
                 generation_id=generation_id,
+                tenant_id=tenant_id or user_id,
                 granted_scopes=(
                     (granted_scopes or frozenset())
                     | get_default_google_oauth_service().scopes_for_user(user_id)
@@ -128,6 +157,7 @@ class LLMService:
         generation_id: str = "local-generation",
         granted_scopes: frozenset[str] | None = None,
         retrieved_context: list[dict] | None = None,
+        tenant_id: str = "",
     ) -> AsyncGenerator[str, None]:
         """Yield text chunks, failing visibly instead of hanging.
 
@@ -136,7 +166,23 @@ class LLMService:
         pipeline can show the user an error and end the turn.
         """
         yielded_any = False
-        idle_timeout = float(getattr(settings, "PROVIDER_TURN_TIMEOUT_SECONDS", 30.0))
+        # Cooldown gate: after a 429, wait out the provider window inside
+        # the turn (spoken progress covers the wait) instead of sending
+        # immediately and burning more TPM on another doomed request.
+        import time as _gate_time
+        remaining_cooldown = getattr(self, "_rate_limited_until", 0.0) - _gate_time.monotonic()
+        if remaining_cooldown > 45:
+            raise ProviderTurnError(
+                f"I hit a temporary rate limit with the language model. Please wait about {math.ceil(remaining_cooldown)} seconds and try again.",
+                code="PROVIDER_RATE_LIMITED",
+            )
+        if remaining_cooldown > 0:
+            logger.warning("LLM rate-limit cooldown: waiting %.1fs before sending.", remaining_cooldown)
+            await asyncio.sleep(remaining_cooldown)
+        idle_timeout = float(getattr(settings, "PROVIDER_TURN_TIMEOUT_SECONDS", 60.0))
+        total_timeout = float(getattr(settings, "PROVIDER_TURN_TOTAL_TIMEOUT_SECONDS", 180.0))
+        import time as _time
+        deadline = _time.monotonic() + total_timeout
         for attempt in range(2):
             stream = self._raw_stream(
                 conversation_history,
@@ -146,12 +192,16 @@ class LLMService:
                 generation_id=generation_id,
                 granted_scopes=granted_scopes,
                 retrieved_context=retrieved_context,
+                tenant_id=tenant_id or user_id,
             )
             iterator = stream.__aiter__()
             try:
                 while True:
+                    remaining = deadline - _time.monotonic()
+                    if remaining <= 0:
+                        raise asyncio.TimeoutError()
                     try:
-                        text = await asyncio.wait_for(iterator.__anext__(), timeout=idle_timeout)
+                        text = await asyncio.wait_for(iterator.__anext__(), timeout=min(idle_timeout, remaining))
                     except StopAsyncIteration:
                         break
                     yielded_any = True
@@ -168,15 +218,47 @@ class LLMService:
             except Exception as exc:
                 err_lower = str(exc).lower()
                 is_rate_limit = "429" in err_lower or "rate_limit" in err_lower
-                if attempt == 0 and not yielded_any and is_rate_limit:
-                    logger.warning("LLM stream hit rate limit; retrying once after 1.8s.")
-                    await asyncio.sleep(1.8)
+                is_bad_tool_json = (
+                    "failed to parse tool call" in err_lower
+                    or "parse tool call arguments" in err_lower
+                    or "tool call arguments as json" in err_lower
+                )
+                if is_rate_limit:
+                    wait = parse_retry_after_seconds(str(exc))
+                    import time as _rl_time
+                    self._rate_limited_until = _rl_time.monotonic() + wait
+                    if attempt == 0 and not yielded_any and wait <= 40:
+                        # Wait out the window and retry once in-turn; the
+                        # pipeline's spoken progress covers the silence.
+                        logger.warning("LLM stream hit rate limit; retrying once after %.1fs.", wait)
+                        await asyncio.sleep(wait)
+                        self._rate_limited_until = 0.0
+                        continue
+                if attempt == 0 and not yielded_any and is_bad_tool_json:
+                    logger.warning("LLM emitted malformed tool-call JSON; retrying turn once.")
+                    continue
+                is_unbound_tool = (
+                    "not in request.tools" in err_lower
+                    or "attempted to call tool" in err_lower
+                )
+                if attempt == 0 and not yielded_any and is_unbound_tool and self.tools_enabled:
+                    # Model called a tool outside the intent subset (the
+                    # prompt may name it). Nothing executed yet, so retry
+                    # the turn once with the full core tool set bound.
+                    logger.warning("LLM called an unbound tool; retrying turn once with full tool set.")
+                    self.graph.force_full_tools_once = True
                     continue
                 logger.error("Error streaming response from %s: %s", settings.LLM_PROVIDER, exc)
                 if is_rate_limit:
+                    wait = math.ceil(parse_retry_after_seconds(str(exc)))
                     raise ProviderTurnError(
-                        "I hit a temporary rate limit with the language model. Please wait two seconds and try again.",
+                        f"I hit a temporary rate limit with the language model. Please wait about {wait} seconds and try again.",
                         code="PROVIDER_RATE_LIMITED",
+                    ) from exc
+                if is_bad_tool_json:
+                    raise ProviderTurnError(
+                        "The language model produced an invalid tool request. Please try again.",
+                        code="PROVIDER_FAILURE",
                     ) from exc
                 raise ProviderTurnError(
                     "The language model could not be reached. Please check the provider configuration and try again.",

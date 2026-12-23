@@ -19,7 +19,7 @@ from langgraph._internal._constants import (
     RESUME,
 )
 from backend.tools.executor import ToolExecutor
-from backend.tools.registry import ToolDefinition, ToolRegistry
+from backend.tools.registry import ToolDefinition, ToolRegistry, select_tool_names
 from backend.tools.schemas import ToolCallRequest, ToolContext
 
 
@@ -53,6 +53,7 @@ class VoiceAgentState(TypedDict):
     turn_id: str
     generation_id: str
     granted_scopes: frozenset[str]
+    tenant_id: str
     tool_call_count: int
 
 class VoiceAgentGraph:
@@ -71,6 +72,7 @@ class VoiceAgentGraph:
         self.max_tool_calls = max_tool_calls
         self.on_tool_event = on_tool_event
         self._tool_calls = 0
+        self.force_full_tools_once = False
         self._last_confirmation_result = None
         self.last_resume_text = ""
         self.last_resume_interrupted = False
@@ -124,6 +126,7 @@ class VoiceAgentGraph:
                     turn_id=state.get("turn_id", "legacy-turn"),
                     generation_id=state.get("generation_id", "legacy-generation"),
                     granted_scopes=state.get("granted_scopes", frozenset()),
+                    tenant_id=state.get("tenant_id", "") or state.get("user_id", "legacy-user"),
                 )
                 result = await self.executor.execute(request, context)
                 if result.status == "success":
@@ -152,15 +155,31 @@ class VoiceAgentGraph:
                 else:
                     tool_call_count += 1
                     content = result.error_message or "Tool execution failed."
-            if len(content) > 5_000:
-                content = content[:5_000] + "... [truncated]"
+            if len(content) > 2_500:
+                content = content[:2_500] + "... [truncated]"
             tool_messages.append(ToolMessage(content=content, tool_call_id=call_id, name=name))
         self._tool_calls = tool_call_count
         return {"messages": tool_messages, "tool_call_count": tool_call_count}
 
     async def _respond(self, state: VoiceAgentState, config: RunnableConfig) -> dict[str, list[BaseMessage]]:
         token_queue = (config.get("configurable") or {}).get("_token_queue")
-        active_model = self.model if int(state.get("tool_call_count", 0)) >= self.max_tool_calls else self.bound_model
+        if int(state.get("tool_call_count", 0)) >= self.max_tool_calls or not self.tools:
+            active_model = self.model
+        elif self.force_full_tools_once:
+            # Recovery retry after the provider rejected a call to a tool
+            # outside the intent subset: bind the full core set once.
+            self.force_full_tools_once = False
+            active_model = self.model.bind_tools(self.tools)
+        else:
+            # Bind only intent-relevant tools: full core schemas cost
+            # ~2.2k tokens per call and exhaust Groq's TPM budget.
+            recent = " ".join(
+                str(getattr(m, "content", "") or "") + " " + str(getattr(m, "name", "") or "")
+                for m in state["messages"][-6:]
+            )
+            names = select_tool_names(recent, {t.name for t in self.tools})
+            subset = [t for t in self.tools if t.name in names]
+            active_model = self.model.bind_tools(subset) if subset else self.model
         if token_queue is not None and hasattr(active_model, "astream"):
             full = None
             async for chunk in active_model.astream(state["messages"]):
@@ -183,6 +202,7 @@ class VoiceAgentGraph:
         turn_id: str = "legacy-turn",
         generation_id: str = "legacy-generation",
         granted_scopes: frozenset[str] = frozenset(),
+        tenant_id: str = "",
     ) -> list[BaseMessage]:
         self._tool_calls = 0
         config = self._thread_config(session_id, turn_id, generation_id)
@@ -194,6 +214,7 @@ class VoiceAgentGraph:
                 "turn_id": turn_id,
                 "generation_id": generation_id,
                 "granted_scopes": granted_scopes,
+                "tenant_id": tenant_id or user_id,
                 "tool_call_count": 0,
             },
             config={**config, "recursion_limit": max(4, self.max_tool_calls * 2 + 2)},
@@ -255,6 +276,7 @@ class VoiceAgentGraph:
             turn_id = context.get("turn_id", "legacy-turn")
             generation_id = context.get("generation_id", "legacy-generation")
             granted_scopes = context.get("granted_scopes", frozenset())
+            tenant_id = context.get("tenant_id", "") or user_id
             token_queue: asyncio.Queue[str | None] = asyncio.Queue()
             config = self._thread_config(session_id, turn_id, generation_id)
             config["configurable"]["_token_queue"] = token_queue
@@ -268,6 +290,7 @@ class VoiceAgentGraph:
                         "turn_id": turn_id,
                         "generation_id": generation_id,
                         "granted_scopes": granted_scopes,
+                        "tenant_id": tenant_id,
                         "tool_call_count": 0,
                     },
                     config=config,
