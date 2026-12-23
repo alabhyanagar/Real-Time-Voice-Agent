@@ -60,6 +60,32 @@ class ToolExecutor:
                     display[key] = normalize_spoken_filename(display[key])
         except Exception:
             pass
+        if request.tool_name in {"google_drive_create", "google_drive_update"}:
+            try:
+                from .google_tools import clean_drive_content
+                for key in ("content", "append_text"):
+                    if isinstance(display.get(key), str):
+                        display[key] = clean_drive_content(display[key])
+            except Exception:
+                pass
+        if request.tool_name == "google_drive_download":
+            display.setdefault("destination", "downloads folder in the app directory")
+            display.setdefault("format", display.get("format") or "default (Docs PDF, Sheets xlsx, others original)")
+            try:
+                from .google_tools import GoogleWorkspaceService
+                token = current_tool_context.set(context)
+                try:
+                    meta = await asyncio.wait_for(
+                        asyncio.to_thread(lambda: GoogleWorkspaceService()._drive_resolve(str(display.get("name_or_id") or ""))),
+                        timeout=3.0)
+                finally:
+                    current_tool_context.reset(token)
+                if meta.get("name"):
+                    display["name_or_id"] = meta["name"]
+                if meta.get("size") and str(meta["size"]).isdigit():
+                    display["size"] = f"{int(meta['size']) / (1024 * 1024):.2f} MB"
+            except Exception:
+                pass  # unresolved: confirmation still shows name + destination
         recipients = [display.get(k) for k in ("to", "cc", "bcc")]
         attendees = display.get("attendees") or []
         self_words = {"me", "myself", "self", "my email", "my email address", "i", "mine"}

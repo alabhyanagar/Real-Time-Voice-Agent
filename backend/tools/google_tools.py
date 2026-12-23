@@ -41,6 +41,34 @@ CONTACTS_READ_SCOPE = "https://www.googleapis.com/auth/contacts.readonly"
 CONTACTS_OTHER_READ_SCOPE = "https://www.googleapis.com/auth/contacts.other.readonly"
 
 
+_INSTRUCTION_CONTENT_RE = re.compile(
+    r"^\s*(?:and\s+)?(?:add|append|create|write|put|insert|a\s+(?:second|new|another)\s+line)\b.*?\b(?:saying|that says|with the text|with content)\s*[:\-]?\s*(.+)$",
+    re.I | re.S)
+
+
+def clean_drive_content(text: str | None) -> str | None:
+    """Strip a leaked instruction sentence from Drive create/append content.
+
+    Live 2026-12-23: 'add a second line to the drive test file saying
+    appended line' was appended verbatim. Content is only what follows
+    'saying'/'that says' when the text starts as an instruction.
+    """
+    if text is None:
+        return None
+    match = _INSTRUCTION_CONTENT_RE.match(text.strip())
+    if match:
+        return match.group(1).strip().strip("'\"")
+    return text
+
+
+def _drive_name_key(value: str) -> str:
+    text = (value or "").lower()
+    text = re.sub(r"\s+dot\s+", ".", text)
+    text = re.sub(r"\.[a-z0-9]{1,8}$", "", text.strip())
+    return re.sub(r"[^a-z0-9]+", "", text)
+
+
+
 class GoogleWorkspaceService:
     def __init__(self, client: httpx.Client | None = None, *, access_token: str | None = None, granted_scopes: set[str] | frozenset[str] = frozenset()):
         self.client = client
@@ -853,6 +881,11 @@ class GoogleWorkspaceService:
 
     def _drive_resolve(self, name_or_id: str) -> dict:
         value = (name_or_id or "").strip()
+        # Strip leaked intent words (incl. STT 'late' for 'delete') and
+        # system suffixes so resolution is by file name only.
+        value = re.sub(r"^(?:please\s+)?(?:delete|remove|trash|read|download|open|late)\s+(?:the\s+)?(?:file\s+)?",
+                       "", value, flags=re.I)
+        value = re.sub(r"\s+(?:from|in)\s+(?:google\s+)?drive\.?$", "", value, flags=re.I).strip()
         if not value:
             raise GoogleToolError("Tell me the Drive file name or ID.")
         if re.fullmatch(r"[A-Za-z0-9_-]{20,}", value):
@@ -864,29 +897,58 @@ class GoogleWorkspaceService:
                     return meta
             except GoogleToolError:
                 pass
-        found = json.loads(self.drive_search(query=value, max_results=10))["items"]
-        if not found:
+        # Name-only candidates (never full-text): a content match must not
+        # substitute an unrelated file for the name the user asked for.
+        esc = value.replace("\\", "\\\\").replace("'", "\\'")
+        payload = self._request(
+            "GET", "/drive/v3/files",
+            scope=DRIVE_METADATA_SCOPE if DRIVE_METADATA_SCOPE in self.granted_scopes else DRIVE_READ_SCOPE,
+            params={"pageSize": 25, "fields": self._DRIVE_FIELDS, "orderBy": "modifiedTime desc",
+                    "q": f"name contains '{esc}' and trashed = false"})
+        candidates = payload.get("files", [])
+        if not candidates:
+            tokens = [t for t in re.split(r"[^A-Za-z0-9]+", value) if len(t) > 2][:4]
+            if tokens:
+                ors = " or ".join(
+                    f"name contains '{t.replace(chr(39), chr(92)+chr(39))}'" for t in tokens)
+                payload = self._request(
+                    "GET", "/drive/v3/files",
+                    scope=DRIVE_METADATA_SCOPE if DRIVE_METADATA_SCOPE in self.granted_scopes else DRIVE_READ_SCOPE,
+                    params={"pageSize": 25, "fields": self._DRIVE_FIELDS,
+                            "orderBy": "modifiedTime desc",
+                            "q": f"({ors}) and trashed = false"})
+                candidates = payload.get("files", [])
+        req_key = _drive_name_key(value)
+        req_tokens = {t for t in re.split(r"[^a-z0-9]+", value.lower()) if t}
+        scored = []
+        for f in candidates:
+            name = f.get("name") or ""
+            key = _drive_name_key(name)
+            if not key or not req_key:
+                continue
+            ratio = SequenceMatcher(None, req_key, key).ratio()
+            name_tokens = {t for t in re.split(r"[^a-z0-9]+", name.lower()) if t}
+            if key == req_key:
+                score = 1.0
+            elif req_tokens and req_tokens <= name_tokens:
+                score = max(ratio, 0.85)
+            elif key in req_key or req_key in key:
+                score = max(ratio, 0.82)
+            else:
+                score = ratio
+            scored.append((score, f))
+        scored.sort(key=lambda item: item[0], reverse=True)
+        if not scored or scored[0][0] < 0.82:
             raise GoogleToolError(
                 f"No file matching '{value[:80]}' found in Google Drive. "
-                "Try a shorter name or ask for recent Drive files.")
-        exact = [f for f in found if (f["name"] or "").lower() == value.lower()]
-        if len(exact) == 1:
-            chosen = exact[0]
-        elif len(found) == 1:
-            chosen = found[0]
-        else:
-            scored = sorted(found, key=lambda f: SequenceMatcher(
-                None, value.lower(), (f["name"] or "").lower()).ratio(), reverse=True)
-            if SequenceMatcher(None, value.lower(), (scored[0]["name"] or "").lower()).ratio() >= 0.85 \
-                    and scored[0]["name"] != scored[1]["name"]:
-                chosen = scored[0]
-            else:
-                names = ", ".join(f["name"] for f in found[:5])
-                raise GoogleToolError(
-                    f"Several Drive files match '{value[:80]}': {names}. Ask the user which one.")
-        return {"id": chosen["id"], "name": chosen["name"], "mimeType": chosen["mime_type"],
-                "modifiedTime": chosen["modified_time"], "size": chosen["size"],
-                "webViewLink": chosen["link"]}
+                "It may be in the workspace or knowledge base instead, which are "
+                "separate systems. Try a shorter name or ask for recent Drive files.")
+        if len(scored) > 1 and scored[1][0] >= 0.82 and scored[0][0] - scored[1][0] < 0.05 \
+                and _drive_name_key(scored[0][1].get("name") or "") != _drive_name_key(scored[1][1].get("name") or ""):
+            names = ", ".join(f.get("name") or "?" for _, f in scored[:5])
+            raise GoogleToolError(
+                f"Several Drive files match '{value[:80]}': {names}. Ask the user which one.")
+        return scored[0][1]
 
     def _drive_text(self, meta: dict) -> tuple[str, str]:
         """Return (text, note) for a Drive file; honest note for binary types."""
@@ -928,6 +990,7 @@ class GoogleWorkspaceService:
         }, separators=(",", ":"))
 
     def drive_create(self, *, name: str, content: str = "", mime_type: str | None = None) -> str:
+        content = clean_drive_content(content) or ""
         self._bounded(name, 300)
         if len(content or "") > 100_000:
             raise GoogleToolError("Drive content must be at most 100000 characters")
@@ -952,6 +1015,8 @@ class GoogleWorkspaceService:
     def drive_update(self, *, name_or_id: str, append_text: str | None = None,
                      content: str | None = None, name: str | None = None,
                      description: str | None = None) -> str:
+        append_text = clean_drive_content(append_text)
+        content = clean_drive_content(content)
         if append_text is None and content is None and name is None and description is None:
             raise GoogleToolError("Drive update needs append_text, content, name, or description")
         meta = self._drive_resolve(name_or_id)
@@ -987,6 +1052,83 @@ class GoogleWorkspaceService:
                            "system": "Google Drive",
                            "note": "Google Docs are rewritten as plain text; formatting may be lost.",
                            "updated_at": datetime.now(timezone.utc).isoformat()},
+                          separators=(",", ":"))
+
+    _DOWNLOAD_EXPORTS = {
+        "application/vnd.google-apps.document": {
+            "pdf": "application/pdf",
+            "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "txt": "text/plain"},
+        "application/vnd.google-apps.spreadsheet": {
+            "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "csv": "text/csv", "pdf": "application/pdf"},
+        "application/vnd.google-apps.presentation": {
+            "pdf": "application/pdf",
+            "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "txt": "text/plain"},
+        "application/vnd.google-apps.drawing": {"png": "image/png", "pdf": "application/pdf"},
+    }
+    _DOWNLOAD_DEFAULT = {
+        "application/vnd.google-apps.document": "pdf",
+        "application/vnd.google-apps.spreadsheet": "xlsx",
+        "application/vnd.google-apps.presentation": "pdf",
+        "application/vnd.google-apps.drawing": "png",
+    }
+    MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024
+
+    def drive_download(self, *, name_or_id: str, format: str | None = None,
+                       download_dir: str | Path | None = None) -> str:
+        meta = self._drive_resolve(name_or_id)
+        mime = meta.get("mimeType") or ""
+        if mime == "application/vnd.google-apps.folder":
+            raise GoogleToolError("That is a Drive folder; download a file inside it instead.")
+        if mime == "application/vnd.google-apps.shortcut":
+            raise GoogleToolError("That is a Drive shortcut; download the original file instead.")
+        size = meta.get("size")
+        if size and str(size).isdigit() and int(size) > self.MAX_DOWNLOAD_BYTES:
+            raise GoogleToolError(
+                f"File is {int(size) // (1024*1024)} MB, over the 25 MB voice download limit. "
+                "Download it from the Drive web UI instead.")
+        fmt = (format or "").strip().lower().lstrip(".") or None
+        fid = quote(str(meta["id"]), safe="")
+        ext = None
+        if mime in self._DOWNLOAD_EXPORTS:
+            fmt = fmt or self._DOWNLOAD_DEFAULT[mime]
+            export_mime = self._DOWNLOAD_EXPORTS[mime].get(fmt)
+            if not export_mime:
+                raise GoogleToolError(
+                    f"Format '{fmt}' is not available for this file; use "
+                    + ", ".join(sorted(self._DOWNLOAD_EXPORTS[mime])) + ".")
+            raw = self._request_bytes("GET", f"/drive/v3/files/{fid}/export",
+                                      scopes=(DRIVE_READ_SCOPE, DRIVE_SCOPE),
+                                      params={"mimeType": export_mime})
+            ext = fmt
+        else:
+            if fmt:
+                raise GoogleToolError("This file downloads in its original format; no format choice applies.")
+            raw = self._request_bytes("GET", f"/drive/v3/files/{fid}",
+                                      scopes=(DRIVE_READ_SCOPE, DRIVE_SCOPE),
+                                      params={"alt": "media"})
+        if len(raw) > self.MAX_DOWNLOAD_BYTES:
+            raise GoogleToolError("Downloaded file exceeds the 25 MB voice download limit; not saved.")
+        dest_dir = Path(download_dir) if download_dir else Path.cwd() / "downloads"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", Path(meta.get("name") or "drive-file").name).strip() or "drive-file"
+        if ext and not safe_name.lower().endswith(f".{ext}"):
+            safe_name = f"{safe_name}.{ext}"
+        dest = dest_dir / safe_name
+        counter = 1
+        while dest.exists():
+            dest = dest_dir / f"{Path(safe_name).stem} ({counter}){Path(safe_name).suffix}"
+            counter += 1
+        tmp = dest.with_suffix(dest.suffix + ".part")
+        tmp.write_bytes(raw)
+        tmp.replace(dest)
+        return json.dumps({"downloaded": True, "file": self._drive_item(meta),
+                           "system": "Google Drive", "saved_to": str(dest),
+                           "size_bytes": len(raw),
+                           "guidance": "Tell the user the saved path and size.",
+                           "downloaded_at": datetime.now(timezone.utc).isoformat()},
                           separators=(",", ":"))
 
     def drive_delete(self, *, name_or_id: str) -> str:
@@ -1213,17 +1355,23 @@ def google_drive_read(name_or_id: str) -> str:
 
 @tool
 def google_drive_create(name: str, content: str = "") -> str:
-    """Create a document in Google Drive with the given name and content. Confirmation-gated."""
+    """Create a document in Google Drive. content is ONLY the text to put in it (what follows 'saying'), never the instruction sentence. Confirmation-gated."""
     return GoogleWorkspaceService(granted_scopes={DRIVE_FILE_SCOPE, DRIVE_SCOPE}).drive_create(name=name, content=content)
 
 
 @tool
 def google_drive_update(name_or_id: str, append_text: str | None = None, content: str | None = None, name: str | None = None) -> str:
-    """Append to or replace a Google Drive document by name or ID, or rename it. Confirmation-gated."""
+    """Append to or replace a Google Drive document by name or ID, or rename it. append_text/content is ONLY the text itself (what follows 'saying'), never the instruction sentence. Confirmation-gated."""
     return GoogleWorkspaceService(granted_scopes={DRIVE_SCOPE}).drive_update(name_or_id=name_or_id, append_text=append_text, content=content, name=name)
 
 
 @tool
 def google_drive_delete(name_or_id: str) -> str:
-    """Move a Google Drive file (not workspace/KB) to Drive trash by name or ID. Confirmation-gated."""
+    """Move a Google Drive file (not workspace/KB) to Drive trash by name or ID. Use for Drive delete requests, never google_drive_read. Confirmation-gated."""
     return GoogleWorkspaceService(granted_scopes={DRIVE_SCOPE}).drive_delete(name_or_id=name_or_id)
+
+
+@tool
+def google_drive_download(name_or_id: str, format: str | None = None) -> str:
+    """Download a Google Drive file by name or ID to the local downloads folder. Google Docs export as PDF by default (format: pdf/docx/txt), Sheets as xlsx (xlsx/csv/pdf), other files as-is. Confirmation-gated."""
+    return GoogleWorkspaceService(granted_scopes={DRIVE_READ_SCOPE, DRIVE_METADATA_SCOPE}).drive_download(name_or_id=name_or_id, format=format)

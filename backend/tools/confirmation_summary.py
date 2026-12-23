@@ -40,6 +40,7 @@ _SPECS: dict[str, tuple[str, list[tuple[str, str]]]] = {
     "google_drive_create": ("Create a document in Google Drive (not workspace or knowledge base)", [("Name", "name"), ("Content", "content")]),
     "google_drive_update": ("Update a document in Google Drive (not workspace or knowledge base)", [("Document", "name_or_id"), ("Append", "append_text"), ("New content", "content"), ("New name", "name")]),
     "google_drive_delete": ("Move a file to Google Drive trash (not workspace or knowledge base)", [("Document", "name_or_id")]),
+    "google_drive_download": ("Download a file from Google Drive to this computer", [("File", "name_or_id"), ("Format", "format"), ("Size", "size"), ("Destination", "destination")]),
     "graph_files_update": ("Update a file in OneDrive", [("File ID", "file_id"), ("Content", "content")]),
     "sms_send": ("Send an SMS", [("To", "to"), ("Message", "body")]),
     "sms_draft": ("Draft an SMS", [("To", "to"), ("Message", "body")]),
