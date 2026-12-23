@@ -11,13 +11,13 @@ from backend.core.rate_limit import ConnectionRateLimiter
 from backend.core.security import authenticate_websocket
 from backend.protocol.audio_frames import validate_audio_frame
 from backend.protocol import parse_event
-from backend.protocol.messages import AudioFormat, AudioFormatEvent, AudioFrameMetadata, CancelEvent, FlushEvent, HelloEvent, PingEvent, ToolConfirmationResponseEvent
+from backend.protocol.messages import AudioFormat, AudioFormatEvent, AudioFrameMetadata, CancelEvent, FlushEvent, HelloEvent, PingEvent, ToolConfirmationResponseEvent, UserTextEvent
 from backend.services.pipeline_orchestrator import PipelineOrchestrator
 from backend.sessions.session_manager import session_manager
 
 router = APIRouter()
 logger = logging.getLogger("uvicorn.error")
-rate_limiter = ConnectionRateLimiter(settings.WS_RATE_LIMIT_PER_MINUTE, settings.WS_MAX_CONNECTIONS_PER_USER)
+rate_limiter = ConnectionRateLimiter(settings.WS_RATE_LIMIT_PER_MINUTE, settings.WS_MAX_CONNECTIONS_PER_USER, settings.REDIS_URL)
 
 def _origin_allowed(websocket: WebSocket) -> bool:
     """Allow non-browser clients while enforcing configured browser origins."""
@@ -67,14 +67,33 @@ def _event_metadata(session_id: str, *, sequence: int = 0, generation_id: str | 
     }
 
 
-async def _send_error(websocket: WebSocket, session_id: str, code: str, message: str, *, retryable: bool = False):
-    await websocket.send_json({
+async def _send_error(websocket: WebSocket, session_id: str, code: str, message: str, *, retryable: bool = False, orchestrator=None):
+    payload = {
         "type": "error",
-        **_event_metadata(session_id, sequence=_next_sequence(websocket)),
+        **_event_metadata(session_id, generation_id=websocket.scope.get("voice_generation_id") if hasattr(websocket, "scope") else None),
         "code": code,
         "message": message,
         "retryable": retryable,
-    })
+    }
+    send_raw = getattr(orchestrator, "send_raw_event", None)
+    if send_raw is not None:
+        await send_raw(payload)
+    else:
+        payload["sequence"] = _next_sequence(websocket)
+        await websocket.send_json(payload)
+
+
+async def _send_pong(websocket: WebSocket, session_id: str, orchestrator=None):
+    payload = {
+        "type": "pong",
+        **_event_metadata(session_id, generation_id=websocket.scope.get("voice_generation_id")),
+    }
+    send_raw = getattr(orchestrator, "send_raw_event", None)
+    if send_raw is not None:
+        await send_raw(payload)
+    else:
+        payload["sequence"] = _next_sequence(websocket)
+        await websocket.send_json(payload)
 
 
 @router.websocket("/ws/audio")
@@ -87,18 +106,43 @@ async def audio_websocket_endpoint(websocket: WebSocket):
         return
     user_id = str(claims.get("sub"))
     rate_limit_id = user_id if user_id != "anonymous" else f"anon_{session_id}"
-    if not rate_limiter.acquire(rate_limit_id):
-        await websocket.close(code=status.WS_1013_TRY_AGAIN_LATER)
-        return
-
+    # Check origin before acquiring a connection slot: acquiring first and
+    # then rejecting leaked the slot permanently.
     if not _origin_allowed(websocket):
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
 
-    await websocket.accept()
+    if not await rate_limiter.acquire_async(rate_limit_id):
+        await websocket.close(code=status.WS_1013_TRY_AGAIN_LATER)
+        return
+
+    session = session_manager.claim(session_id, user_id, _claim_scopes(claims), _claim_tenant(claims, user_id))
+    if session is None:
+        # Another live connection holds this session id; do not hijack it.
+        await rate_limiter.release_async(rate_limit_id)
+        try:
+            await websocket.accept()
+            if not hasattr(websocket, "scope"):
+                websocket.scope = {}
+            websocket.scope["voice_sequence"] = 0
+            await _send_error(
+                websocket, session_id, "SESSION_IN_USE",
+                "This session is already connected. Close the other connection and try again.",
+                retryable=True,
+            )
+        except Exception:
+            pass
+        await websocket.close(code=status.WS_1013_TRY_AGAIN_LATER)
+        return
+
+    try:
+        await websocket.accept()
+    except Exception:
+        session_manager.remove(session_id, session)
+        await rate_limiter.release_async(rate_limit_id)
+        raise
     if not hasattr(websocket, "scope"):
         websocket.scope = {}
-    session = session_manager.create(session_id, user_id, _claim_scopes(claims), _claim_tenant(claims, user_id))
     websocket.scope["voice_session_id"] = session_id
     websocket.scope["voice_user_id"] = user_id
     websocket.scope["voice_sequence"] = 0
@@ -142,7 +186,8 @@ async def audio_websocket_endpoint(websocket: WebSocket):
             await websocket.close(code=status.WS_1011_INTERNAL_ERROR)
         except Exception:
             pass
-        session_manager.remove(session_id)
+        session_manager.remove(session_id, session)
+        await rate_limiter.release_async(rate_limit_id)
         return
 
     try:
@@ -152,20 +197,22 @@ async def audio_websocket_endpoint(websocket: WebSocket):
                     websocket.receive(), timeout=max(1, settings.WS_HEARTBEAT_SECONDS)
                 )
             except asyncio.TimeoutError:
-                await websocket.send_json({
-                    "type": "pong",
-                    **_event_metadata(session_id, sequence=_next_sequence(websocket), generation_id=websocket.scope["voice_generation_id"]),
-                })
+                await _send_pong(websocket, session_id, orchestrator)
                 continue
 
             if message.get("type") == "websocket.disconnect":
                 break
 
-            if not rate_limiter.allow_message(rate_limit_id):
+            # Audio frames are exempt from the control-message rate limit:
+            # the browser sends metadata+binary every 20 ms (200 msg/s),
+            # which alone exhausts a 12,000/min limit in ~60 s and killed
+            # live voice sessions. Frame size is bounded separately below.
+            _is_audio_meta = "text" in message and '"audio_frame"' in str(message.get("text", ""))[:64]
+            if "bytes" not in message and not _is_audio_meta and not await rate_limiter.allow_message_async(rate_limit_id):
                 await _send_error(websocket, session_id, "RATE_LIMITED", "WebSocket message rate exceeded", retryable=True)
                 await websocket.close(code=status.WS_1013_TRY_AGAIN_LATER)
                 break
-            
+
             if "bytes" in message:
                 audio_chunk = message["bytes"]
                 if not isinstance(audio_chunk, bytes):
@@ -183,7 +230,7 @@ async def audio_websocket_endpoint(websocket: WebSocket):
                 try:
                     validate_audio_frame(audio_chunk, AudioFrameMetadata(
                         session_id=session_id,
-                        turn_id="gateway",
+                        turn_id=websocket.scope.get("voice_turn_id", "gateway"),
                         byte_length=len(audio_chunk),
                         frame_index=0,
                     ), server_audio_format)
@@ -202,8 +249,16 @@ async def audio_websocket_endpoint(websocket: WebSocket):
                         await websocket.close(code=status.WS_1009_MESSAGE_TOO_BIG)
                         break
                     event = parse_event(text_data, direction="client")
+                    if getattr(event, "session_id", session_id) != session_id:
+                        # Events for another session are never processed.
+                        await _send_error(
+                            websocket, session_id, "SESSION_ID_MISMATCH",
+                            "Message session_id does not match this connection.",
+                            orchestrator=orchestrator,
+                        )
+                        continue
                     if (
-                        event.type not in {"hello", "audio_format", "ping", "audio_frame", "cancel", "flush"}
+                        event.type not in {"hello", "audio_format", "ping", "audio_frame", "cancel", "flush", "tool_confirmation_response", "user_text", "client_metrics"}
                         and event.generation_id
                         and event.generation_id != websocket.scope["voice_generation_id"]
                     ):
@@ -219,8 +274,23 @@ async def audio_websocket_endpoint(websocket: WebSocket):
                             )
                             await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
                             break
+                        # Acknowledge hello so clients can tell a fresh
+                        # session from a resumed one. Resumed only when
+                        # the client presented a prior session handle.
+                        ack = {
+                            "type": "hello_ack",
+                            **_event_metadata(session_id, generation_id=websocket.scope.get("voice_generation_id")),
+                            "resumed": bool(event.resume_token and event.resume_token == session_id),
+                            "server_version": "1.0.0",
+                        }
+                        send_raw = getattr(orchestrator, "send_raw_event", None)
+                        if send_raw is not None:
+                            await send_raw(ack)
+                        else:
+                            ack["sequence"] = _next_sequence(websocket)
+                            await websocket.send_json(ack)
                     elif isinstance(event, PingEvent):
-                        await websocket.send_json({"type": "pong", **_event_metadata(session_id, sequence=_next_sequence(websocket), generation_id=websocket.scope["voice_generation_id"])})
+                        await _send_pong(websocket, session_id, orchestrator)
                     elif isinstance(event, AudioFormatEvent):
                         expected = server_audio_format
                         if event.format != expected:
@@ -229,30 +299,64 @@ async def audio_websocket_endpoint(websocket: WebSocket):
                             break
                     elif event.type == "audio_frame":
                         expected_audio_bytes = event.byte_length
+                        # Use the client's turn_id from the audio_frame metadata for validation
+                        websocket.scope["voice_turn_id"] = event.turn_id
                         if expected_audio_bytes > settings.WS_MAX_MESSAGE_BYTES:
                             await _send_error(websocket, session_id, "AUDIO_FRAME_TOO_LARGE", "Audio metadata exceeds the configured limit")
                             await websocket.close(code=status.WS_1009_MESSAGE_TOO_BIG)
                             break
                     elif isinstance(event, (CancelEvent, FlushEvent)):
-                        await orchestrator.interrupt()
+                        # The orchestrator is the single writer of
+                        # audio_flush; the router must not emit a second
+                        # one (duplicate, out-of-order sequences).
+                        try:
+                            await orchestrator.interrupt(reason=event.reason or "cancel")
+                        except TypeError:
+                            await orchestrator.interrupt()
                         websocket.scope["voice_generation_id"] = getattr(getattr(orchestrator, "session", None), "generation_id", websocket.scope["voice_generation_id"])
-                        await websocket.send_json({
-                            "type": "audio_flush",
-                            **_event_metadata(session_id, sequence=_next_sequence(websocket), generation_id=websocket.scope["voice_generation_id"]),
-                            "reason": event.reason,
-                        })
                     elif isinstance(event, ToolConfirmationResponseEvent):
-                        await orchestrator.handle_tool_confirmation(event.confirmation_id, event.approved)
+                        # Tool confirmation handling should not cancel the main response generation task.
+                        # The orchestrator handles confirmation internally and manages its own tasks.
+                        task = asyncio.create_task(orchestrator.handle_tool_confirmation(event.confirmation_id, event.approved))
+                        task.add_done_callback(
+                            lambda t: logger.error("Confirmation task failed: %s", t.exception()) 
+                            if not t.cancelled() and t.exception() else None
+                        )
+                        # Store confirmation task separately to avoid race with main response task
+                        if not hasattr(orchestrator, "_confirmation_tasks"):
+                            orchestrator._confirmation_tasks = set()
+                        orchestrator._confirmation_tasks.add(task)
+                        task.add_done_callback(orchestrator._confirmation_tasks.discard)
+                    elif isinstance(event, UserTextEvent):
+                        await orchestrator.handle_text_input(event.text)
+                    elif event.type == "client_metrics":
+                        # Browser mic diagnostics (track label/settings,
+                        # silence detection). Log-only; never affects the
+                        # turn. Values are bounded by the message size cap.
+                        logger.info(
+                            "Client metrics session=%s %s",
+                            session_id,
+                            {k: str(v)[:160] for k, v in list(event.metrics.items())[:20]},
+                        )
                 except (ValueError, json.JSONDecodeError) as protocol_error:
-                    await _send_error(websocket, session_id, "INVALID_PROTOCOL_MESSAGE", str(protocol_error))
-                    await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
-                    break
+                    # One malformed message must not kill the session or leak
+                    # internal validation details to the user.
+                    logger.warning("Invalid protocol message from %s: %s", session_id, protocol_error)
+                    await _send_error(
+                        websocket,
+                        session_id,
+                        "INVALID_PROTOCOL_MESSAGE",
+                        "That message could not be understood and was ignored.",
+                        retryable=True,
+                        orchestrator=orchestrator,
+                    )
+                    continue
 
     except WebSocketDisconnect:
         logger.info(f"Client disconnected: {client_ip}")
     except Exception as e:
         logger.error(f"WebSocket error with {client_ip}: {str(e)}")
     finally:
-        rate_limiter.release(rate_limit_id)
+        await rate_limiter.release_async(rate_limit_id)
         await orchestrator.close()
-        session_manager.remove(session_id)
+        session_manager.remove(session_id, session)

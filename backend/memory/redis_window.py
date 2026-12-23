@@ -87,8 +87,16 @@ def _digest(value: str) -> str:
 class RedisMemoryWindow:
     """Bounded memory keyed by authenticated user and session, with TTL."""
 
-    def __init__(self, redis_client: Any | None = None, *, policy: MemoryPolicy | None = None, summarizer: ConversationSummarizer | None = None):
-        self.redis = redis_client or runtime_resources.redis or _fallback
+    def __init__(self, redis_client: Any | None = None, *, policy: MemoryPolicy | None = None, summarizer: ConversationSummarizer | None = None, durable: bool = False, store: Any | None = None):
+        self.redis = redis_client or runtime_resources.redis or store
+        if self.redis is None and durable and getattr(settings, "LOCAL_STATE_PERSISTENCE", True):
+            # No Redis configured: persist locally so a restart keeps the
+            # conversation, matching RAG document durability.
+            from backend.core.local_state import get_local_state_store
+
+            self.redis = get_local_state_store()
+        if self.redis is None:
+            self.redis = _fallback
         self.policy = policy or MemoryPolicy()
         self.summarizer = summarizer or ConversationSummarizer(max_chars=self.policy.summary_max_chars)
 
@@ -181,11 +189,18 @@ class RedisMemoryWindow:
         _, meta_key, _ = self._keys(user_id, session_id)
         return await self.redis.get(meta_key + ":cancel") == generation_id
 
-    async def delete_session(self, user_id: str, session_id: str) -> None:
+    async def session_exists(self, user_id: str, session_id: str) -> bool:
+        _, _, index = self._keys(user_id, session_id)
+        return session_id in await self.redis.smembers(index)
+
+    async def delete_session(self, user_id: str, session_id: str) -> bool:
+        """Delete a session; return False when it did not exist."""
+        existed = await self.session_exists(user_id, session_id)
         messages_key, meta_key, index = self._keys(user_id, session_id)
         await self.redis.delete(messages_key, meta_key, meta_key + ":cancel")
         if hasattr(self.redis, "srem"):
             await self.redis.srem(index, session_id)
+        return existed
 
     async def export_session(self, user_id: str, session_id: str) -> dict[str, object]:
         snapshot = await self.load(user_id, session_id)
@@ -203,5 +218,5 @@ _default_memory: RedisMemoryWindow | None = None
 def get_default_memory() -> RedisMemoryWindow:
     global _default_memory
     if _default_memory is None:
-        _default_memory = RedisMemoryWindow()
+        _default_memory = RedisMemoryWindow(durable=True)
     return _default_memory

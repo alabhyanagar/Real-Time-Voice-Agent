@@ -1,5 +1,11 @@
 """Deterministic session state model."""
-from enum import StrEnum
+try:
+    from enum import StrEnum
+except ImportError:
+    from enum import Enum
+
+    class StrEnum(str, Enum):
+        pass
 
 class SessionState(StrEnum):
     IDLE = "IDLE"
@@ -17,10 +23,12 @@ class SessionState(StrEnum):
 ALLOWED_TRANSITIONS = {
     SessionState.IDLE: {SessionState.CONNECTING, SessionState.CLOSED},
     SessionState.CONNECTING: {SessionState.LISTENING, SessionState.ERROR, SessionState.CLOSED},
-    SessionState.LISTENING: {SessionState.USER_SPEAKING, SessionState.PROCESSING, SessionState.INTERRUPTING, SessionState.ERROR, SessionState.CLOSED},
+    # LISTENING -> SPEAKING: confirmation/error speech after a turn ended.
+    SessionState.LISTENING: {SessionState.USER_SPEAKING, SessionState.PROCESSING, SessionState.SPEAKING, SessionState.INTERRUPTING, SessionState.ERROR, SessionState.CLOSED},
     SessionState.USER_SPEAKING: {SessionState.LISTENING, SessionState.PROCESSING, SessionState.INTERRUPTING, SessionState.ERROR, SessionState.CLOSED},
-    SessionState.PROCESSING: {SessionState.TOOL_PENDING, SessionState.SPEAKING, SessionState.INTERRUPTING, SessionState.ERROR, SessionState.CLOSED},
-    SessionState.TOOL_PENDING: {SessionState.TOOL_RUNNING, SessionState.INTERRUPTING, SessionState.ERROR, SessionState.CLOSED},
+    # PROCESSING -> LISTENING is the text-only completion path (no audio).
+    SessionState.PROCESSING: {SessionState.TOOL_PENDING, SessionState.SPEAKING, SessionState.LISTENING, SessionState.INTERRUPTING, SessionState.ERROR, SessionState.CLOSED},
+    SessionState.TOOL_PENDING: {SessionState.TOOL_RUNNING, SessionState.PROCESSING, SessionState.SPEAKING, SessionState.LISTENING, SessionState.INTERRUPTING, SessionState.ERROR, SessionState.CLOSED},
     SessionState.TOOL_RUNNING: {SessionState.PROCESSING, SessionState.SPEAKING, SessionState.INTERRUPTING, SessionState.ERROR, SessionState.CLOSED},
     SessionState.SPEAKING: {SessionState.LISTENING, SessionState.INTERRUPTING, SessionState.ERROR, SessionState.CLOSED},
     SessionState.INTERRUPTING: {SessionState.LISTENING, SessionState.ERROR, SessionState.CLOSED},

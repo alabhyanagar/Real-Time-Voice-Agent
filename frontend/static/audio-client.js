@@ -1,7 +1,8 @@
 export class AudioClient {
-    constructor({ onFrame, onSpeaking } = {}) {
+    constructor({ onFrame, onSpeaking, onTrackEvent } = {}) {
         this.onFrame = onFrame;
         this.onSpeaking = onSpeaking;
+        this.onTrackEvent = onTrackEvent;
         this.context = null;
         this.stream = null;
         this.source = null;
@@ -13,8 +14,25 @@ export class AudioClient {
     }
 
     async devices() {
+        if (!navigator.mediaDevices?.enumerateDevices) return [];
         const devices = await navigator.mediaDevices.enumerateDevices();
         return devices.filter((device) => device.kind === 'audioinput');
+    }
+
+    async ensurePlayback() {
+        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+        if (!this.context) {
+            // Use browser's native sample rate; the worklet will resample to 16kHz
+            this.context = new AudioContextClass();
+        }
+        if (this.context.state === 'suspended') {
+            await this.context.resume();
+        }
+        if (!this.playback && window.VoicePlaybackQueue) {
+            // Server sends 16 kHz PCM; pass that rate so the queue resamples
+            // to the context rate instead of playing ~3x too fast at 48 kHz.
+            this.playback = new window.VoicePlaybackQueue(this.context, 16000);
+        }
     }
 
     async start(deviceId = '') {
@@ -26,13 +44,24 @@ export class AudioClient {
                 echoCancellation: true,
                 noiseSuppression: true,
                 autoGainControl: true,
-                sampleRate: 16000,
+                // No sampleRate constraint: forcing 16 kHz capture can make
+                // Chrome hand back a silent stream on some Windows devices.
+                // Capture at the device-native rate; the worklet resamples
+                // to 16 kHz PCM for the server.
                 ...(this.deviceId ? { deviceId: { exact: this.deviceId } } : {}),
             },
         });
-        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-        this.context = new AudioContextClass({ sampleRate: 16000 });
-        this.playback = new window.VoicePlaybackQueue(this.context, 16000);
+        // Honour a mute chosen before (re)connect on the fresh track too,
+        // and surface OS/browser-level mute or device loss immediately
+        // instead of streaming exact-zero frames forever.
+        this.stream.getAudioTracks().forEach((track) => {
+            track.enabled = !this.muted;
+            track.onmute = () => this.onTrackEvent?.('muted', this.trackDiagnostics());
+            track.onunmute = () => this.onTrackEvent?.('unmuted', this.trackDiagnostics());
+            track.onended = () => this.onTrackEvent?.('ended', this.trackDiagnostics());
+        });
+        console.info('[mic] capture started', this.trackDiagnostics());
+        await this.ensurePlayback();
         this.source = this.context.createMediaStreamSource(this.stream);
         await this.context.audioWorklet.addModule('/static/audio-worklet.js');
         this.processor = new AudioWorkletNode(this.context, 'voice-capture-processor', {
@@ -47,6 +76,23 @@ export class AudioClient {
         silentGain.gain.value = 0;
         this.processor.connect(silentGain);
         silentGain.connect(this.context.destination);
+    }
+
+    trackDiagnostics() {
+        const track = this.stream?.getAudioTracks?.()[0];
+        if (!track) return { mic_track_label: 'none' };
+        const settings = track.getSettings ? track.getSettings() : {};
+        return {
+            mic_track_label: String(track.label || 'unknown').slice(0, 120),
+            mic_track_muted: track.muted ? 1 : 0,
+            mic_track_enabled: track.enabled ? 1 : 0,
+            mic_track_ready_state: String(track.readyState || 'unknown'),
+            mic_sample_rate: settings.sampleRate || 0,
+            mic_channel_count: settings.channelCount || 0,
+            mic_echo_cancellation: settings.echoCancellation ? 1 : 0,
+            mic_noise_suppression: settings.noiseSuppression ? 1 : 0,
+            mic_auto_gain_control: settings.autoGainControl ? 1 : 0,
+        };
     }
 
     enqueue(buffer) {

@@ -14,11 +14,30 @@ class RuntimeResources:
     dependencies: dict[str, str] = field(default_factory=dict)
 
     async def startup(self) -> None:
-        self.dependencies = {"configuration": "ready", "telemetry": "configured"}
+        llm_key = {
+            "groq": getattr(settings, "GROQ_API_KEY", ""),
+            "gemini": getattr(settings, "GEMINI_API_KEY", ""),
+            "anthropic": getattr(settings, "ANTHROPIC_API_KEY", ""),
+        }.get(getattr(settings, "LLM_PROVIDER", "groq"), "")
+        self.dependencies = {
+            "configuration": "ready",
+            # Metrics recording is wired in-process; LangSmith export is not.
+            "telemetry": "recording" if getattr(settings, "TELEMETRY_ENABLED", False) else "metrics_only",
+            "llm": "configured" if (getattr(settings, "LLM_PROVIDER", "groq") == "local" or llm_key) else "missing_key",
+            "stt": "configured" if getattr(settings, "DEEPGRAM_API_KEY", "") else "missing_key",
+            "tts": "configured" if (getattr(settings, "ELEVENLABS_API_KEY", "") or getattr(settings, "DEEPGRAM_API_KEY", "")) else "missing_key",
+            "memory": "redis" if getattr(settings, "MEMORY_REDIS_REQUIRED", False) else ("local_sqlite" if getattr(settings, "LOCAL_STATE_PERSISTENCE", True) else "in_process"),
+        }
+        try:
+            from backend.services.vad_service import VADService
+            vad_ok = VADService.preload_model()
+            self.dependencies["vad_model"] = "ready" if vad_ok else "unavailable"
+        except Exception:
+            self.dependencies["vad_model"] = "failed"
         if settings.MEMORY_REDIS_REQUIRED or settings.REQUIRE_EXTERNAL_SERVICES:
             try:
                 import redis.asyncio as redis
-                self.redis = redis.from_url(settings.REDIS_URL, decode_responses=True)
+                self.redis = redis.from_url(settings.REDIS_URL, decode_responses=True, socket_connect_timeout=2.0)
                 await self.redis.ping()
                 self.dependencies["redis"] = "ready"
 
@@ -47,6 +66,12 @@ class RuntimeResources:
                 continue
             if hasattr(resource, "dispose"):
                 result = resource.dispose()
+                if hasattr(result, "__await__"):
+                    await result
+                continue
+            aclose = getattr(resource, "aclose", None)
+            if aclose:
+                result = aclose()
                 if hasattr(result, "__await__"):
                     await result
                 continue

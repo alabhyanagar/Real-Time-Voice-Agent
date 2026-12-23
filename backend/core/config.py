@@ -35,11 +35,17 @@ class Settings(BaseSettings):
     LLM_MODEL: Optional[str] = None
     LLM_BASE_URL: Optional[str] = None
     STT_PROVIDER: Literal["deepgram"] = "deepgram"
+    # Deepgram Flux keyterm prompting: comma-separated names/places/terms
+    # to bias recognition (e.g. "YourName,YourCity"). Plain terms only.
+    STT_KEYTERMS: str = ""
+    # Flux multilingual language hints (comma-separated). en+hi preserves
+    # Hindi code-switching while biasing Indian-English names/places.
+    STT_LANGUAGE_HINTS: str = "en,hi"
     TTS_PROVIDER: Literal["elevenlabs", "deepgram"] = "elevenlabs"
 
     # Existing Groq configuration retained for backwards compatibility.
     GROQ_API_KEY: str = ""
-    GROQ_MODEL: str = "qwen/qwen3.8-27b"
+    GROQ_MODEL: str = "openai/gpt-oss-120b"
 
     # Future provider credentials. Empty values are valid in development when
     # that provider is not selected.
@@ -54,8 +60,15 @@ class Settings(BaseSettings):
 
     # Provider request controls.
     PROVIDER_CONNECT_TIMEOUT_SECONDS: float = 5.0
-    PROVIDER_READ_TIMEOUT_SECONDS: float = 30.0
-    PROVIDER_MAX_RETRIES: int = 2
+    PROVIDER_READ_TIMEOUT_SECONDS: float = 20.0
+    PROVIDER_MAX_RETRIES: int = 1
+    # Hard ceiling for one provider-backed turn stage (LLM stream idle gap,
+    # one TTS sentence). A turn must fail visibly instead of hanging.
+    # Idle gap allowed between LLM stream chunks. Tool execution and
+    # reasoning models can legitimately produce nothing for >30s.
+    PROVIDER_TURN_TIMEOUT_SECONDS: float = 60.0
+    # Absolute ceiling for one LLM turn regardless of chunk activity.
+    PROVIDER_TURN_TOTAL_TIMEOUT_SECONDS: float = 180.0
 
     # WebSocket and audio limits. Enforcement will be added in later steps.
     ALLOWED_ORIGINS: List[str] = Field(
@@ -82,10 +95,17 @@ class Settings(BaseSettings):
     MEMORY_MAX_MESSAGE_CHARS: int = 32_000
     POSTGRES_DSN: str = "postgresql+asyncpg://voice_agent:voice_agent@localhost:5432/voice_agent"
     CHROMA_PATH: str = "data/chroma"
+    # File-backed local state (conversation memory + quota) used when Redis
+    # is not configured, so a restart does not silently forget everything.
+    LOCAL_STATE_PERSISTENCE: bool = True
+    LOCAL_STATE_DB_PATH: str = "data/voice_agent_state.sqlite3"
+    RAG_MIN_SCORE: float = 0.2
     RAG_MAX_DOCUMENT_BYTES: int = 10_000_000
     RAG_CHUNK_SIZE: int = 900
     RAG_CHUNK_OVERLAP: int = 120
-    RAG_TOP_K: int = 5
+    RAG_TOP_K: int = 3
+    RAG_CONTEXT_MAX_CHARS: int = 2400
+    USER_TIMEZONE: str = "Asia/Kolkata"
 
     # Authentication and policy configuration. Enforcement is intentionally
     # deferred to the gateway-hardening step.
@@ -95,9 +115,19 @@ class Settings(BaseSettings):
     JWT_ALGORITHM: str = "HS256"
     JWT_EXPIRE_SECONDS: int = 3600
     REQUIRE_EXTERNAL_SERVICES: bool = False
+    QUOTA_ENABLED: bool = True
+    # Local/dev default is unlimited (0). Hosted deployments set a cap,
+    # e.g. QUOTA_DAILY_TURNS=50. QUOTA_DAILY_TURNS takes precedence over
+    # the legacy QUOTA_MAX_TURNS_PER_DAY name.
+    QUOTA_DAILY_TURNS: Optional[int] = None
+    QUOTA_MAX_TURNS_PER_DAY: int = 0
+    QUOTA_MAX_VOICE_MINUTES_PER_DAY: float = 0.0
+    QUOTA_MAX_SEARCHES_PER_DAY: int = 0
     TOOL_EXECUTION_TIMEOUT_SECONDS: float = 15.0
     MAX_TOOL_CALLS_PER_TURN: int = 4
     TOOLS_ENABLED: bool = False
+    TOOL_GROUPS: List[str] = Field(default_factory=lambda: ["safe", "knowledge", "web", "workspace", "google"])
+    CORE_TOOLS_ONLY: bool = True
     WORKSPACE_ROOTS: List[str] = Field(default_factory=list)
     WORKSPACE_MAX_LIST_RESULTS: int = 100
     WORKSPACE_MAX_SEARCH_FILE_BYTES: int = 1_000_000
@@ -108,12 +138,17 @@ class Settings(BaseSettings):
     WORKSPACE_GIT_TIMEOUT_SECONDS: float = 15.0
     WORKSPACE_ALLOWED_EXTENSIONS: List[str] = Field(default_factory=list)
     WORKSPACE_SECRET_FILE_PATTERNS: List[str] = Field(default_factory=lambda: [".env", "*.pem", "*.key", "*secret*", "*credential*", "id_rsa", "id_ed25519"])
-    WEB_SEARCH_ENDPOINT: str = ""
+    WEB_SEARCH_PROVIDER: Literal["google", "brave", "generic"] = "google"
+    WEB_SEARCH_ENDPOINT: str = "https://api.search.brave.com/res/v1/web/search"
     WEB_SEARCH_API_KEY: str = ""
+    SERPER_API_KEY: str = ""
+    GOOGLE_SEARCH_API_KEY: str = ""
+    GOOGLE_SEARCH_CX: str = ""
     WEB_ALLOWED_DOMAINS: List[str] = Field(default_factory=list)
     WEB_MAX_RESULTS: int = 10
     WEB_MAX_RESPONSE_BYTES: int = 1_000_000
-    WEB_FETCH_TIMEOUT_SECONDS: float = 15.0
+    WEB_FETCH_MAX_TEXT_CHARS: int = 4_000
+    WEB_FETCH_TIMEOUT_SECONDS: float = 8.0
     WEB_USER_AGENT: str = "RealTimeVoiceAgent/1.0"
     GOOGLE_ACCESS_TOKEN: str = ""
     GOOGLE_API_BASE_URL: str = "https://www.googleapis.com"
@@ -151,8 +186,9 @@ class Settings(BaseSettings):
     TWILIO_ALLOWED_DESTINATIONS: List[str] = Field(default_factory=list)
     WS_RATE_LIMIT_PER_MINUTE: int = 12_000
     WS_MAX_CONNECTIONS_PER_USER: int = 4
-    VAD_SPEECH_ONSET_FRAMES: int = 2
-    VAD_SILENCE_HANGOVER_FRAMES: int = 5
+    BARGE_IN_ENABLED: bool = False
+    VAD_SPEECH_ONSET_FRAMES: int = 7
+    VAD_SILENCE_HANGOVER_FRAMES: int = 6
 
     # Observability configuration.
     TELEMETRY_ENABLED: bool = False
@@ -184,6 +220,16 @@ class Settings(BaseSettings):
 
         if self.PROVIDER_MAX_RETRIES < 0:
             raise ValueError("PROVIDER_MAX_RETRIES cannot be negative")
+
+        if self.PROVIDER_CONNECT_TIMEOUT_SECONDS <= 0 or self.PROVIDER_READ_TIMEOUT_SECONDS <= 0 or self.PROVIDER_TURN_TIMEOUT_SECONDS <= 0:
+            raise ValueError("Provider timeouts must be positive")
+
+        if (self.QUOTA_DAILY_TURNS is not None and self.QUOTA_DAILY_TURNS < 0) or self.QUOTA_MAX_TURNS_PER_DAY < 0 or self.QUOTA_MAX_VOICE_MINUTES_PER_DAY < 0 or self.QUOTA_MAX_SEARCHES_PER_DAY < 0:
+            raise ValueError("Quota limits cannot be negative; use 0 for unlimited")
+        if self.RAG_CONTEXT_MAX_CHARS <= 0:
+            raise ValueError("RAG_CONTEXT_MAX_CHARS must be positive")
+        if not 0.0 <= self.RAG_MIN_SCORE <= 1.0:
+            raise ValueError("RAG_MIN_SCORE must be between 0 and 1")
 
         if self.WS_MAX_MESSAGE_BYTES <= 0:
             raise ValueError("WS_MAX_MESSAGE_BYTES must be positive")

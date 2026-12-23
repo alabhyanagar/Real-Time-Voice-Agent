@@ -66,6 +66,20 @@ if frontend_dir.exists():
     async def index():
         return FileResponse(str(frontend_dir / "index.html"))
 
+    @app.get("/privacy")
+    async def privacy():
+        privacy_path = frontend_dir / "privacy.html"
+        if privacy_path.exists():
+            return FileResponse(str(privacy_path))
+        return FileResponse(str(frontend_dir / "index.html"))
+
+    @app.get("/support")
+    async def support():
+        support_path = frontend_dir / "support.html"
+        if support_path.exists():
+            return FileResponse(str(support_path))
+        return FileResponse(str(frontend_dir / "index.html"))
+
     @app.get("/app.js")
     async def get_app_js():
         app_js_path = static_dir / "app_modular.js" if (static_dir / "app_modular.js").exists() else frontend_dir / "app.js"
@@ -89,4 +103,76 @@ async def readiness_check():
             status_code=503,
             content={"status": "not_ready", "dependencies": runtime_resources.dependencies},
         )
-    return {"status": "ready", "dependencies": runtime_resources.dependencies}
+    if runtime_resources.dependencies.get("vad_model") in {"unavailable", "failed"}:
+        # Voice input cannot work without VAD; do not claim readiness.
+        return JSONResponse(
+            status_code=503,
+            content={"status": "degraded", "dependencies": runtime_resources.dependencies},
+        )
+    voice_ready = (
+        runtime_resources.dependencies.get("vad_model") == "ready"
+        and runtime_resources.dependencies.get("stt") == "configured"
+        and runtime_resources.dependencies.get("tts") == "configured"
+        and runtime_resources.dependencies.get("llm") == "configured"
+    )
+    return {
+        "status": "ready",
+        "voice_ready": voice_ready,
+        "dependencies": runtime_resources.dependencies,
+    }
+
+
+@app.get("/api/v1/capabilities")
+async def runtime_capabilities():
+    from backend.services.llm_service import effective_tool_groups
+    from backend.tools.registry import ToolRegistry
+
+    active_groups = effective_tool_groups(settings)
+    active_tools = (
+        [d.tool.name for d in ToolRegistry(groups=active_groups, core_only=getattr(settings, "CORE_TOOLS_ONLY", True)).definitions]
+        if settings.TOOLS_ENABLED
+        else []
+    )
+    if settings.SERPER_API_KEY:
+        web_search_mode = "serper_google"
+    elif settings.GOOGLE_SEARCH_API_KEY and settings.GOOGLE_SEARCH_CX:
+        web_search_mode = "google_cse"
+    elif settings.WEB_SEARCH_API_KEY:
+        web_search_mode = "brave"
+    else:
+        web_search_mode = "duckduckgo_fallback"
+    llm_key = {
+        "groq": getattr(settings, "GROQ_API_KEY", ""),
+        "gemini": getattr(settings, "GEMINI_API_KEY", ""),
+        "anthropic": getattr(settings, "ANTHROPIC_API_KEY", ""),
+    }.get(settings.LLM_PROVIDER, "")
+    try:
+        from backend.memory.rag import get_default_retriever
+
+        store = get_default_retriever().store
+        rag_available = store.collection is not None or store.path.exists()
+    except Exception:
+        rag_available = False
+    return {
+        "environment": settings.ENVIRONMENT,
+        "llm_provider": settings.LLM_PROVIDER,
+        "llm_model": settings.active_llm_model,
+        "llm_configured": bool(settings.LLM_PROVIDER == "local" or llm_key),
+        "stt_provider": settings.STT_PROVIDER,
+        "stt_configured": bool(getattr(settings, "DEEPGRAM_API_KEY", "")),
+        "tts_provider": settings.TTS_PROVIDER,
+        "tts_configured": bool(getattr(settings, "ELEVENLABS_API_KEY", "") or getattr(settings, "DEEPGRAM_API_KEY", "")),
+        "vad_available": runtime_resources.dependencies.get("vad_model") == "ready",
+        "tools_enabled": settings.TOOLS_ENABLED,
+        "tool_groups": active_groups,
+        "active_tools": active_tools,
+        "web_search_mode": web_search_mode,
+        "google_oauth_configured": bool(settings.GOOGLE_OAUTH_CLIENT_ID and settings.GOOGLE_OAUTH_CLIENT_SECRET),
+        "microsoft_oauth_configured": bool(settings.MICROSOFT_OAUTH_CLIENT_ID and settings.MICROSOFT_OAUTH_CLIENT_SECRET),
+        "workspace_roots_count": len(settings.WORKSPACE_ROOTS),
+        "rag_available": rag_available,
+        "telemetry_enabled": settings.TELEMETRY_ENABLED,
+        "metrics_recording": True,
+        "quota_enabled": settings.QUOTA_ENABLED,
+        "memory_persistence": runtime_resources.dependencies.get("memory", "unknown"),
+    }

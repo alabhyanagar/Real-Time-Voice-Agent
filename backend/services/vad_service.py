@@ -29,23 +29,61 @@ class VADService:
         )
         self._load_model()
 
+    @classmethod
+    def preload_model(cls) -> bool:
+        """Preloads and caches the Silero VAD model during application startup."""
+        try:
+            with cls._model_lock:
+                if cls._model_cache is None:
+                    torch.set_num_threads(1)
+                    model_loaded = False
+                    # Try silero_vad package first (preferred, no torch.hub dependency).
+                    # Prefer the ONNX variant: current torch releases no longer
+                    # ship torch.jit.load, which the TorchScript variant needs.
+                    try:
+                        from silero_vad import load_silero_vad
+                        try:
+                            cls._model_cache = load_silero_vad(onnx=True)
+                        except TypeError:
+                            # Older silero-vad without the onnx parameter.
+                            cls._model_cache = load_silero_vad()
+                        cls._utils_cache = ()
+                        model_loaded = True
+                        logger.info("Silero VAD loaded from silero_vad package.")
+                    except ImportError:
+                        logger.debug("silero_vad package not available, trying torch.hub")
+                    except Exception as e:
+                        logger.warning("Failed to load from silero_vad package: %s", e)
+                    
+                    # Fallback to torch.hub if package not available
+                    if not model_loaded:
+                        try:
+                            cls._model_cache, cls._utils_cache = torch.hub.load(
+                                repo_or_dir="snakers4/silero-vad", model="silero_vad",
+                                force_reload=False, trust_repo=True, skip_validation=True
+                            )
+                            model_loaded = True
+                            logger.info("Silero VAD loaded from torch.hub.")
+                        except Exception as e:
+                            logger.error("Failed to load Silero VAD from torch.hub: %s", e)
+                    
+                    if not model_loaded:
+                        raise RuntimeError("Could not load Silero VAD model from any source")
+            logger.info("Silero VAD model preloaded successfully.")
+            return True
+        except Exception as e:
+            logger.error("Failed to preload Silero VAD model: %s", e)
+            return False
+
+    @property
+    def available(self) -> bool:
+        """True when the real Silero model loaded (not the RMS fallback)."""
+        return self.model is not None
+
     def _load_model(self):
         """Loads the pre-trained enterprise-grade Silero VAD model via torch.hub."""
-        try:
-            with self._model_lock:
-                if self.__class__._model_cache is None:
-                    torch.set_num_threads(1)
-                    self.__class__._model_cache, self.__class__._utils_cache = torch.hub.load(
-                        repo_or_dir="snakers4/silero-vad", model="silero_vad",
-                        force_reload=False, trust_repo=True
-                    )
-                self.model, self.utils = self.__class__._model_cache, self.__class__._utils_cache
-            logger.info("Silero VAD model loaded successfully.")
-        except Exception as e:
-            # A deployment can preload the model at startup; retain a safe energy
-            # fallback so the gateway remains available while the model downloads.
-            logger.error("Failed to load Silero VAD model: %s", e)
-            self.model = None
+        self.preload_model()
+        self.model, self.utils = self.__class__._model_cache, self.__class__._utils_cache
 
     def process_chunk(self, audio_chunk: bytes) -> float:
         """

@@ -30,8 +30,8 @@ export class VoiceProtocol {
             sequence: this.sequence++,
             ...payload,
         };
-        // Omit generation_id for handshake, audio input, and cancellation frames
-        const unversionedTypes = ['hello', 'audio_format', 'ping', 'audio_frame', 'cancel', 'flush'];
+        // Omit generation_id for handshake, audio input, user text, and cancellation frames
+        const unversionedTypes = ['hello', 'audio_format', 'ping', 'audio_frame', 'user_text', 'cancel', 'flush', 'client_metrics'];
         if (!unversionedTypes.includes(type) && this.generationId) {
             msg.generation_id = this.generationId;
         }

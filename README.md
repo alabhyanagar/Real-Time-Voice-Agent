@@ -21,6 +21,13 @@ Browser microphone
    python -m pip install -r backend/requirements.txt
    ```
 
+   On Linux without a GPU, prefer the CPU-only install to avoid the
+   multi-GB CUDA torch download:
+
+   ```bash
+   python -m pip install -r backend/requirements-cpu.txt
+   ```
+
 3. Copy `.env.example` to `.env` and add provider credentials.
 4. Start the API from the repository root:
 
@@ -54,6 +61,23 @@ The WebSocket test uses a fake orchestrator. It verifies transport behavior with
 
 ## Implementation status
 
-The implementation plan's Steps 0–16 are complete, covering the real-time voice pipeline, LangGraph agent and tools, Redis conversation memory, RAG, browser and native clients, observability, deployment hardening, and evaluation. See [`docs/current_state_handoff.md`](docs/current_state_handoff.md) for the current project stage and active work, and [`docs/step16_testing_evaluation.md`](docs/step16_testing_evaluation.md) for the recorded test and benchmark report.
+This is a demo-stage cascade voice assistant, not a production release.
+The browser voice/text pipeline (Silero VAD, Deepgram STT, LLM, TTS
+playback), session memory, RAG upload/citations, and the tool
+confirmation framework are implemented, but note the defaults:
 
-The repository is now in post-plan integration and stabilization. The latest local changes adjust 20 ms browser audio framing, WebSocket rate limiting and generation/session lifecycle, interruption cleanup, and static asset routing. Those working-tree changes have not yet been verified or committed.
+- Tools are **off by default** (`TOOLS_ENABLED=false`); a fresh clone
+  is a tool-free voice/text chat.
+- Without provider keys in `.env` (Deepgram, Groq or another LLM,
+  ElevenLabs/Deepgram TTS) the UI loads and text turns reply that the
+  model is not configured; voice input/output report themselves as
+  not configured instead of failing silently.
+- The hosted private beta described in the archived planning docs has
+  not been built; Android/desktop clients and Docker deployment are
+  not verified release paths.
+
+Historical plan and handoff documents live under `docs/archive/` and
+describe earlier stages; they overstate current completion. See
+[`docs/archive/current_state_handoff.md`](docs/archive/current_state_handoff.md)
+and [`docs/archive/step16_testing_evaluation.md`](docs/archive/step16_testing_evaluation.md)
+for that history, and judge current behaviour from the code and tests.
