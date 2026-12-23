@@ -242,7 +242,19 @@ class PipelineOrchestrator:
                 confirmation_id=confirmation_id,
                 tool_name=name,
                 prompt=payload.get("prompt", "Confirmation required."),
+                action=payload.get("action", ""),
+                details=payload.get("details") or [],
+                spoken_prompt=payload.get("spoken_prompt", ""),
             ))
+            # Speak exactly what will happen, not just show it: the user may
+            # be hands-free. Cancelled if they approve/reject first; manual
+            # Stop Speaking still interrupts via the normal cancel path.
+            spoken = (payload.get("spoken_prompt") or "").strip()
+            if spoken:
+                task = asyncio.create_task(self._speak_text(spoken, turn_id=self.turn_id, emit_text=False))
+                if not hasattr(self, "_confirmation_prompt_tasks"):
+                    self._confirmation_prompt_tasks = {}
+                self._confirmation_prompt_tasks[confirmation_id] = task
             return
         if status == "completed":
             get_metrics().record_tool_success(name)
@@ -290,6 +302,11 @@ class PipelineOrchestrator:
 
     async def handle_tool_confirmation(self, confirmation_id: str, approved: bool):
         """Execute or reject a user-bound pending tool confirmation and speak the result."""
+        prompt_task = getattr(self, "_confirmation_prompt_tasks", {}).pop(confirmation_id, None)
+        if prompt_task is not None and not prompt_task.done():
+            prompt_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await prompt_task
         self._confirmation_in_progress = getattr(self, "_confirmation_in_progress", 0) + 1
         try:
             await self._handle_tool_confirmation_inner(confirmation_id, approved)
@@ -330,7 +347,7 @@ class PipelineOrchestrator:
             except Exception as exc:
                 if attempt == 0 and ("429" in str(exc) or "rate_limit" in str(exc).lower()):
                     wait = parse_retry_after_seconds(str(exc), default=1.5)
-                    logger.warning("Confirmation summary hit rate limit; retrying once after %.1fs.", wait)
+                    logger.warning("Post-confirmation summary hit rate limit; retrying once after %.1fs.", wait)
                     await asyncio.sleep(wait)
                     continue
                 logger.error("Confirmation resolution failed: %s", exc)
@@ -342,6 +359,11 @@ class PipelineOrchestrator:
                 await self._speak_text(fallback, turn_id=turn_id)
                 return
         if result is None:
+            if getattr(self.llm, "tools_enabled", False):
+                # Tools work; this confirmation was already resolved/expired
+                # (e.g. double approve). Do not show a false disabled banner.
+                logger.info("Confirmation %s already resolved or expired; ignoring.", confirmation_id)
+                return
             await self._send_event(ErrorEvent(session_id=self._session_id(), turn_id=turn_id, code="TOOLS_DISABLED", message="Tool execution is disabled."))
             return
         status = "completed" if result.status == "success" else "failed"
@@ -352,7 +374,7 @@ class PipelineOrchestrator:
         message = summary or default_msg
         await self._speak_text(message, turn_id=turn_id)
 
-    async def _speak_text(self, message: str, *, turn_id: Optional[str] = None):
+    async def _speak_text(self, message: str, *, turn_id: Optional[str] = None, emit_text: bool = True):
         """Deliver an assistant message as text, plus audio when TTS works.
 
         The speaking state and audio_start/audio_end are only emitted
@@ -413,13 +435,14 @@ class PipelineOrchestrator:
                 )
             except Exception as exc:
                 logger.warning("Assistant confirmation turn could not be persisted: %s", exc)
-            await self._send_event(ResponseTextDeltaEvent(
-                session_id=self._session_id(),
-                turn_id=active_turn_id,
-                response_id=self.response_id,
-                text=message,
-                is_final=True,
-            ))
+            if emit_text:
+                await self._send_event(ResponseTextDeltaEvent(
+                    session_id=self._session_id(),
+                    turn_id=active_turn_id,
+                    response_id=self.response_id,
+                    text=message,
+                    is_final=True,
+                ))
             await self._set_state("LISTENING")
             await self._send_state("listening")
         except asyncio.CancelledError:
@@ -434,13 +457,14 @@ class PipelineOrchestrator:
                 message="Audio synthesis failed, showing text response.",
                 retryable=True,
             ))
-            await self._send_event(ResponseTextDeltaEvent(
-                session_id=self._session_id(),
-                turn_id=active_turn_id,
-                response_id=self.response_id,
-                text=message,
-                is_final=True,
-            ))
+            if emit_text:
+                await self._send_event(ResponseTextDeltaEvent(
+                    session_id=self._session_id(),
+                    turn_id=active_turn_id,
+                    response_id=self.response_id,
+                    text=message,
+                    is_final=True,
+                ))
             await self._set_state("LISTENING")
             await self._send_state("listening")
 

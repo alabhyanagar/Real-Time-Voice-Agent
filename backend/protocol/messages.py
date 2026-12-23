@@ -123,6 +123,9 @@ class ToolConfirmationEvent(EventEnvelope):
     tool_name: str
     confirmation_id: str
     prompt: str
+    action: str = ""
+    details: list[dict[str, str]] = Field(default_factory=list)
+    spoken_prompt: str = ""
 
 class UiCardEvent(EventEnvelope):
     type: Literal["ui_card"] = "ui_card"

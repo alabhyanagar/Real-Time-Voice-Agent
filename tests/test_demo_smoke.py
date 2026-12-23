@@ -112,6 +112,8 @@ def test_demo_websocket_user_text_and_confirmation_spoken_resume():
                         break
                 assert confirmation_evt is not None
                 assert confirmation_evt["tool_name"] == "demo_create_item"
+                assert confirmation_evt["details"] == [{"label": "Title", "value": "Agenda"}]
+                assert "Agenda" in confirmation_evt["spoken_prompt"]
 
                 ws.send_json({
                     "type": "tool_confirmation_response",
@@ -125,7 +127,8 @@ def test_demo_websocket_user_text_and_confirmation_spoken_resume():
 
                 got_audio = False
                 got_summary = None
-                for _ in range(15):
+                # Spoken confirmation prompt adds state/audio events first.
+                for _ in range(40):
                     raw = ws.receive()
                     if "bytes" in raw and raw["bytes"]:
                         assert len(raw["bytes"]) % 2 == 0

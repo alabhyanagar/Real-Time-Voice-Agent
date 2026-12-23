@@ -41,6 +41,9 @@ class ToolResult(BaseModel):
     retryable: bool = False
     confirmation_id: str | None = None
     audit_id: str | None = None
+    confirmation_action: str | None = None
+    confirmation_details: list[dict[str, str]] = Field(default_factory=list)
+    confirmation_spoken_prompt: str | None = None
 
 
 class PolicyDecision(BaseModel):

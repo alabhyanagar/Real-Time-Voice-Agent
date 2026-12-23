@@ -139,6 +139,9 @@ class VoiceAgentGraph:
                         "tool_name": name,
                         "call_id": call_id,
                         "prompt": result.error_message or "User confirmation is required before this tool can run.",
+                        "action": result.confirmation_action or "",
+                        "details": result.confirmation_details,
+                        "spoken_prompt": result.confirmation_spoken_prompt or "",
                     }, config)
                     if not isinstance(decision, dict) or decision.get("confirmation_id") != result.confirmation_id:
                         resumed = await self.executor.reject_confirmation(result.confirmation_id or "", context)

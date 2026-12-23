@@ -498,16 +498,33 @@ function renderCitations(citations) {
 const confirmationModal = document.getElementById('confirmation-modal');
 const confirmationPrompt = document.getElementById('confirmation-prompt');
 const confirmationTool = document.getElementById('confirmation-tool');
+const confirmationDetails = document.getElementById('confirmation-details');
 const confirmApproveBtn = document.getElementById('confirm-approve-btn');
 const confirmRejectBtn = document.getElementById('confirm-reject-btn');
 
 function showConfirmation(data) {
+    const detailLines = (data.details || []).map((d) => `${d.label}: ${d.value}`);
     if (!confirmationModal) {
-        const approved = window.confirm(`${data.prompt}\n\nTool: ${data.tool_name}`);
+        const approved = window.confirm(`${data.prompt}\n\n${detailLines.join('\n')}\n\nTool: ${data.tool_name}`);
         send('tool_confirmation_response', { confirmation_id: data.confirmation_id, approved });
         return;
     }
-    if (confirmationPrompt) confirmationPrompt.textContent = data.prompt || 'Please confirm execution of this action.';
+    if (confirmationPrompt) confirmationPrompt.textContent = data.action ? `${data.action}?` : (data.prompt || 'Please confirm execution of this action.');
+    if (confirmationDetails) {
+        confirmationDetails.replaceChildren(...(data.details || []).map((d) => {
+            const row = document.createElement('div');
+            row.className = 'flex gap-2';
+            const label = document.createElement('dt');
+            label.className = 'text-slate-400 shrink-0 font-semibold';
+            label.textContent = `${d.label}:`;
+            const value = document.createElement('dd');
+            value.className = 'text-slate-200 break-words min-w-0';
+            value.textContent = d.value;
+            row.append(label, value);
+            return row;
+        }));
+        confirmationDetails.hidden = !(data.details || []).length;
+    }
     if (confirmationTool) confirmationTool.textContent = data.tool_name || 'external action';
     confirmationModal.hidden = false;
     confirmationModal.classList.remove('hidden');
