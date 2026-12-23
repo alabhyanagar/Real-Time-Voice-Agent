@@ -7,6 +7,7 @@ from langchain_core.tools import BaseTool
 
 from .safe_tools import calculate, get_current_time, time_difference
 from .knowledge_tools import knowledge_base_delete, knowledge_base_list
+from .memory_tools import memory_forget, memory_list, memory_remember
 from .schemas import ToolRisk
 from .web_tools import get_weather, web_extract_facts, web_fetch, web_search, web_summarize
 from .google_tools import (
@@ -104,6 +105,9 @@ class ToolRegistry:
         "time_difference",
         "knowledge_base_list",
         "knowledge_base_delete",
+        "memory_remember",
+        "memory_list",
+        "memory_forget",
         "web_search",
         "web_fetch",
         "get_weather",
@@ -148,6 +152,9 @@ class ToolRegistry:
             ToolDefinition(time_difference, group="safe"),
             ToolDefinition(knowledge_base_list, group="knowledge"),
             ToolDefinition(knowledge_base_delete, risk_level="high", requires_confirmation=True, group="knowledge"),
+            ToolDefinition(memory_remember, group="memory"),
+            ToolDefinition(memory_list, group="memory"),
+            ToolDefinition(memory_forget, risk_level="high", requires_confirmation=True, group="memory"),
             ToolDefinition(workspace_list_files, timeout_seconds=10.0, group="workspace"),
             ToolDefinition(workspace_search, timeout_seconds=15.0, group="workspace"),
             ToolDefinition(workspace_read_file, timeout_seconds=10.0, group="workspace"),
@@ -248,6 +255,7 @@ class ToolRegistry:
 _ALWAYS = {"calculate", "get_current_time", "time_difference",
            "knowledge_base_list", "knowledge_base_delete"}
 _INTENT_GROUPS = (
+    (("remember", "forget", "what do you remember", "memory", "memories", "my favourite", "my favorite", "i prefer"), {"memory_remember", "memory_list", "memory_forget"}),
     (("knowledge base", "knowledge-base", "document", "uploaded", "upload", "file"), {"knowledge_base_list", "knowledge_base_delete"}),
     (("email", "gmail", "inbox", "mail", "send it", "reply", "unread", "draft"), {"google_gmail_search", "google_gmail_read", "google_gmail_inbox_summary", "google_gmail_read_aloud", "google_gmail_draft", "google_gmail_reply", "google_gmail_send", "google_contacts_search", "google_account_profile"}),
     (("calendar", "event", "meeting", "schedule", "appointment", "tomorrow", "reschedule", "cancel"), {"google_calendar_list", "google_calendar_create", "google_calendar_update", "google_calendar_cancel", "google_contacts_search"}),

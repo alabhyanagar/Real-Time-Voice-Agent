@@ -17,7 +17,7 @@ def load_context(state: AgentState) -> dict[str, Any]:
 
 
 def to_langchain_messages(state: AgentState):
-    messages = [SystemMessage(content=build_system_prompt(state.get("retrieved_context")))]
+    messages = [SystemMessage(content=build_system_prompt(state.get("retrieved_context"), state.get("long_term_memories")))]
     for item in state.get("messages", []):
         if item.get("role") == "assistant":
             messages.append(AIMessage(content=item.get("content", "")))

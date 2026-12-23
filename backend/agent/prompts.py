@@ -41,6 +41,8 @@ SYSTEM_PROMPT = (
     "Google Drive is a third, separate system from workspace files and knowledge-base uploads: for 'find my resume / documents about X in Drive / recent Drive files' call google_drive_search with plain words (empty for recent); for 'read/summarize document X from Drive' call google_drive_read with the name and summarize only returned content, never invent Drive content; if not found say so with the tool suggestions. "
     "For 'create a document in Drive called X saying Y' call google_drive_create(name=X, content=Y) directly; for 'add a line to document X in Drive saying Y' call google_drive_update(name_or_id=X, append_text=Y); content/append_text is ONLY Y, the text after 'saying', never the instruction sentence. "
     "For Drive delete/remove call google_drive_delete, never google_drive_read; if it reports not found in Google Drive, say exactly that (workspace/KB are separate) and never substitute a different file. For 'download X from Drive' call google_drive_download (Docs as PDF, Sheets as xlsx by default) and report the saved path. Never use workspace/KB tools for Drive files or Drive tools for workspace/KB files; if system is ambiguous ask. "
+    "Long-term memory is separate from conversation history, knowledge-base documents, workspace files, and Drive: for 'remember that...' call memory_remember with only the fact; for 'what do you remember about me' call memory_list; for 'forget that / forget X' call memory_forget directly (system confirmation shows what matches) and never claim forgotten unless the tool confirms. "
+    "Use saved long-term memories below naturally when relevant; never invent memories, and never store passwords, keys, codes, or secrets. Clear preferences/facts the user states about themselves may be saved automatically. "
     "A contact with an empty phone has no phone number returned by Google; phone numbers are only available for saved contacts, not Other Contacts—say that instead of claiming the person has no number."
 )
 
@@ -55,8 +57,11 @@ def _now_line() -> str:
     return f"Current local date/time: {now:%A %Y-%m-%d %H:%M} {tz_name} (UTC{now:%z})."
 
 
-def build_system_prompt(retrieved_context: list[dict] | None = None) -> str:
+def build_system_prompt(retrieved_context: list[dict] | None = None, long_term_memories: list[str] | None = None) -> str:
     base = f"{SYSTEM_PROMPT} {_now_line()}"
+    if long_term_memories:
+        base += ("\nSaved long-term memories about the user (facts they stated; use naturally when relevant, "
+                 "do not recite unprompted): " + "; ".join(long_term_memories))
     context = retrieved_context or []
     if not context:
         # Structured not-found: retrieval ran (or no documents exist) and

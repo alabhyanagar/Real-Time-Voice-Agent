@@ -36,6 +36,7 @@ _SPECS: dict[str, tuple[str, list[tuple[str, str]]]] = {
     "workspace_delete_file": ("Delete a file from your workspace (demo_workspace folder, moved to trash)", [("File", "relative_path")]),
     "workspace_git_commit": ("Commit workspace files to git", [("Files", "relative_paths"), ("Message", "message")]),
     "workspace_git_revert_commit": ("Revert a git commit in your workspace", [("Commit", "commit_sha")]),
+    "memory_forget": ("Forget a long-term memory about you (not a file or document)", [("Memory matching", "query")]),
     "knowledge_base_delete": ("Delete a document from your knowledge base (uploaded documents, not workspace files)", [("Document", "filename_or_source_id")]),
     "google_drive_create": ("Create a document in Google Drive (not workspace or knowledge base)", [("Name", "name"), ("Content", "content")]),
     "google_drive_update": ("Update a document in Google Drive (not workspace or knowledge base)", [("Document", "name_or_id"), ("Append", "append_text"), ("New content", "content"), ("New name", "name")]),

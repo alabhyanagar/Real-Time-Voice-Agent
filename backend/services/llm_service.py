@@ -56,7 +56,7 @@ def effective_tool_groups(config=settings) -> list[str]:
     # in the system prompt; always register them even if a stale .env
     # TOOL_GROUPS predates the knowledge group (else the model calls
     # knowledge_base_list, which is not in request.tools, and the turn dies).
-    for always in ("safe", "knowledge"):
+    for always in ("safe", "knowledge", "memory"):
         if always not in groups:
             groups.append(always)
     return groups
@@ -110,6 +110,17 @@ class LLMService:
         return self.model is not None
 
     async def _raw_stream(self, conversation_history, *, session_id, user_id, turn_id, generation_id, granted_scopes, retrieved_context, tenant_id=""):
+        long_term_memories: list[str] = []
+        if getattr(settings, "LONG_TERM_MEMORY_ENABLED", True):
+            try:
+                from backend.memory.long_term import extract_auto_memories, get_long_term_memory
+                store = get_long_term_memory()
+                last_user = next((str(m.get("content","")) for m in reversed(conversation_history) if m.get("role")=="user"), "")
+                for fact in extract_auto_memories(last_user):
+                    store.remember(user_id, tenant_id or user_id, fact, source="auto")
+                long_term_memories = store.relevant(user_id, tenant_id or user_id, last_user)
+            except Exception as exc:
+                logger.warning("Long-term memory unavailable this turn: %s", exc)
         if self.tools_enabled:
             state = make_initial_state(
                 conversation_history,
@@ -118,6 +129,7 @@ class LLMService:
                 turn_id=turn_id,
                 generation_id=generation_id,
                 retrieved_context=retrieved_context,
+                long_term_memories=long_term_memories,
             )
             async for chunk in self.graph.astream(
                 to_langchain_messages(state),
@@ -143,6 +155,7 @@ class LLMService:
                 turn_id=turn_id,
                 generation_id=generation_id,
                 retrieved_context=retrieved_context,
+                long_term_memories=long_term_memories,
             ):
                 if text:
                     yield text

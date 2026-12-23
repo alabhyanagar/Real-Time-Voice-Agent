@@ -14,6 +14,7 @@ class AgentState(TypedDict, total=False):
     turn_id: str
     generation_id: str
     retrieved_context: list[dict[str, Any]]
+    long_term_memories: list[str]
     tool_calls: list[dict[str, Any]]
     tool_results: list[dict[str, Any]]
     approval_state: dict[str, Any]
@@ -31,6 +32,7 @@ def make_initial_state(
     turn_id: str = "local-turn",
     generation_id: str = "local-generation",
     retrieved_context: list[dict[str, Any]] | None = None,
+    long_term_memories: list[str] | None = None,
 ) -> AgentState:
     return {
         "messages": list(messages),
@@ -39,6 +41,7 @@ def make_initial_state(
         "turn_id": turn_id,
         "generation_id": generation_id,
         "retrieved_context": list(retrieved_context or []),
+        "long_term_memories": list(long_term_memories or []),
         "tool_calls": [],
         "tool_results": [],
         "approval_state": {"status": "not_required"},

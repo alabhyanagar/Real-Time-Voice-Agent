@@ -93,6 +93,9 @@ class Settings(BaseSettings):
     MEMORY_CANCEL_TTL_SECONDS: int = 300
     MEMORY_SUMMARY_MAX_CHARS: int = 2_000
     MEMORY_MAX_MESSAGE_CHARS: int = 32_000
+    LONG_TERM_MEMORY_ENABLED: bool = True
+    LONG_TERM_MEMORY_MAX_CHARS: int = 1200
+    LONG_TERM_MEMORY_MAX_ITEMS: int = 200
     POSTGRES_DSN: str = "postgresql+asyncpg://voice_agent:voice_agent@localhost:5432/voice_agent"
     CHROMA_PATH: str = "data/chroma"
     # File-backed local state (conversation memory + quota) used when Redis
