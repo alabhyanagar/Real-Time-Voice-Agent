@@ -151,8 +151,14 @@ async def runtime_capabilities():
 
         store = get_default_retriever().store
         rag_available = store.collection is not None or store.path.exists()
+        rag_embedding = {
+            "provider": store.provider.name,
+            "model": store.provider.model,
+            "semantic": bool(getattr(store.provider, "semantic", False)),
+        }
     except Exception:
         rag_available = False
+        rag_embedding = {"provider": "unavailable", "model": "", "semantic": False}
     return {
         "environment": settings.ENVIRONMENT,
         "llm_provider": settings.LLM_PROVIDER,
@@ -171,6 +177,7 @@ async def runtime_capabilities():
         "microsoft_oauth_configured": bool(settings.MICROSOFT_OAUTH_CLIENT_ID and settings.MICROSOFT_OAUTH_CLIENT_SECRET),
         "workspace_roots_count": len(settings.WORKSPACE_ROOTS),
         "rag_available": rag_available,
+        "rag_embedding": rag_embedding,
         "telemetry_enabled": settings.TELEMETRY_ENABLED,
         "metrics_recording": True,
         "quota_enabled": settings.QUOTA_ENABLED,

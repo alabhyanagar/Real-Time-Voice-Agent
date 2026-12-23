@@ -99,7 +99,14 @@ class Settings(BaseSettings):
     # is not configured, so a restart does not silently forget everything.
     LOCAL_STATE_PERSISTENCE: bool = True
     LOCAL_STATE_DB_PATH: str = "data/voice_agent_state.sqlite3"
-    RAG_MIN_SCORE: float = 0.2
+    # None = per-embedding-provider default threshold.
+    RAG_MIN_SCORE: Optional[float] = None
+    # auto|gemini|nvidia|local|lexical. auto prefers an existing Gemini
+    # key, then NVIDIA NIM, then local sentence-transformers if installed,
+    # else an offline lexical fallback (not semantic).
+    RAG_EMBEDDING_PROVIDER: str = "auto"
+    RAG_EMBEDDING_MODEL: str = ""
+    NVIDIA_NIM_API_KEY: str = ""
     RAG_MAX_DOCUMENT_BYTES: int = 10_000_000
     RAG_CHUNK_SIZE: int = 900
     RAG_CHUNK_OVERLAP: int = 120
@@ -228,7 +235,7 @@ class Settings(BaseSettings):
             raise ValueError("Quota limits cannot be negative; use 0 for unlimited")
         if self.RAG_CONTEXT_MAX_CHARS <= 0:
             raise ValueError("RAG_CONTEXT_MAX_CHARS must be positive")
-        if not 0.0 <= self.RAG_MIN_SCORE <= 1.0:
+        if self.RAG_MIN_SCORE is not None and not 0.0 <= self.RAG_MIN_SCORE <= 1.0:
             raise ValueError("RAG_MIN_SCORE must be between 0 and 1")
 
         if self.WS_MAX_MESSAGE_BYTES <= 0:

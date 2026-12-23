@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
-import math
+import logging
 import threading
 from pathlib import Path
 from typing import Any
@@ -12,20 +14,14 @@ from backend.core.config import settings
 from backend.core.lifecycle import runtime_resources
 
 from .citations import build_cited_context
+from .embeddings import LexicalEmbeddingProvider, provider_identity, select_embedding_provider
 from .query_rewriter import QueryRewriter
+
+logger = logging.getLogger(__name__)
 
 
 class RetrievalError(ValueError):
     """Raised when retrieval cannot safely be completed."""
-
-
-def _embedding(text: str, dimensions: int = 64) -> list[float]:
-    values = [0.0] * dimensions
-    for token in text.lower().split():
-        index = int.from_bytes(__import__("hashlib").sha256(token.encode()).digest()[:4], "big") % dimensions
-        values[index] += 1.0
-    norm = math.sqrt(sum(value * value for value in values)) or 1.0
-    return [value / norm for value in values]
 
 
 def _cosine(left: list[float], right: list[float]) -> float:
@@ -33,9 +29,16 @@ def _cosine(left: list[float], right: list[float]) -> float:
 
 
 class RAGStore:
-    def __init__(self, *, path: str | None = None, collection_name: str = "voice_agent_documents", max_document_bytes: int | None = None, client: Any | None = None):
+    def __init__(self, *, path: str | None = None, collection_name: str = "voice_agent_documents", max_document_bytes: int | None = None, client: Any | None = None, embedding_provider: Any | None = None):
         self.path = Path(path or settings.CHROMA_PATH)
-        self.collection_name = collection_name
+        self.provider = select_embedding_provider(embedding_provider)
+        self.provider_id = provider_identity(self.provider)
+        # Versioned collection: vectors from different providers/models are
+        # never mixed. Legacy unversioned chunks are migrated on first use.
+        suffix = hashlib.sha256(self.provider_id.encode()).hexdigest()[:8]
+        self.base_collection_name = collection_name
+        self.collection_name = f"{collection_name}_{suffix}"
+        self._reindexed = False
         self.max_document_bytes = max_document_bytes or settings.RAG_MAX_DOCUMENT_BYTES
         self._lock = threading.RLock()
         self._chroma = client or getattr(runtime_resources, "chroma", None)
@@ -45,7 +48,7 @@ class RAGStore:
                 import chromadb
                 self.path.mkdir(parents=True, exist_ok=True)
                 self._chroma = chromadb.PersistentClient(path=str(self.path))
-            self.collection = self._chroma.get_or_create_collection(name=collection_name, metadata={"hnsw:space": "cosine"})
+            self.collection = self._chroma.get_or_create_collection(name=self.collection_name, metadata={"hnsw:space": "cosine", "embedding_provider": self.provider_id})
         except Exception:
             self.collection = None
             self.path.mkdir(parents=True, exist_ok=True)
@@ -64,20 +67,73 @@ class RAGStore:
         temporary.write_text(json.dumps(records, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
         temporary.replace(self._fallback_path)
 
+
+    async def _embed(self, texts: list[str], *, kind: str = "document") -> list[list[float]]:
+        return await asyncio.to_thread(self.provider.embed, texts, kind=kind)
+
+    async def _ensure_reindexed(self) -> None:
+        """Re-embed chunks stored under a different/legacy provider once."""
+        if self._reindexed:
+            return
+        self._reindexed = True
+        try:
+            if self.collection is not None:
+                if self.collection.count() == 0 and self._chroma is not None:
+                    try:
+                        legacy = self._chroma.get_collection(name=self.base_collection_name)
+                    except Exception:
+                        legacy = None
+                    if legacy is not None and legacy.count():
+                        data = legacy.get(include=["documents", "metadatas"])
+                        records = [
+                            {"id": i, "text": t, "metadata": {**(m or {}), "embedding_provider": self.provider_id}}
+                            for i, t, m in zip(data.get("ids") or [], data.get("documents") or [], data.get("metadatas") or [])
+                        ]
+                        if records:
+                            vectors = await self._embed([str(r["text"]) for r in records])
+                            self.collection.upsert(
+                                ids=[str(r["id"]) for r in records],
+                                documents=[str(r["text"]) for r in records],
+                                metadatas=[r["metadata"] for r in records],
+                                embeddings=vectors,
+                            )
+                            logger.info("Reindexed %d legacy RAG chunks with %s", len(records), self.provider_id)
+                return
+            with self._lock:
+                records = self._fallback_records()
+            stale = [r for r in records if r.get("metadata", {}).get("embedding_provider") != self.provider_id]
+            if stale:
+                vectors = await self._embed([str(r.get("text", "")) for r in stale])
+                for record, vector in zip(stale, vectors):
+                    record["embedding"] = vector
+                    record.setdefault("metadata", {})["embedding_provider"] = self.provider_id
+                with self._lock:
+                    self._write_fallback(records)
+                logger.info("Reindexed %d fallback RAG chunks with %s", len(stale), self.provider_id)
+        except Exception:
+            # Provider unreachable at startup/first use: keep old chunks;
+            # query falls back to lexical scoring over stored text.
+            logger.exception("RAG reindex with %s failed; lexical fallback will be used", self.provider_id)
+            self._reindexed = False
+
     async def upsert(self, records: list[dict[str, object]]) -> None:
         if not records:
             return
+        await self._ensure_reindexed()
+        for record in records:
+            record.setdefault("metadata", {})["embedding_provider"] = self.provider_id
+        vectors = await self._embed([str(record["text"]) for record in records])
         if self.collection is not None:
             self.collection.upsert(
                 ids=[str(record["id"]) for record in records],
                 documents=[str(record["text"]) for record in records],
                 metadatas=[record["metadata"] for record in records],
-                embeddings=[_embedding(str(record["text"])) for record in records],
+                embeddings=vectors,
             )
             return
         with self._lock:
             existing = [record for record in self._fallback_records() if record.get("id") not in {item["id"] for item in records}]
-            self._write_fallback(existing + [{**record, "embedding": _embedding(str(record["text"]))} for record in records])
+            self._write_fallback(existing + [{**record, "embedding": vector} for record, vector in zip(records, vectors)])
 
     async def delete_source(self, *, user_id: str, tenant_id: str, source_id: str) -> int:
         """Delete a source; return how many chunks were removed."""
@@ -129,28 +185,48 @@ class RAGStore:
         if not query.strip() or top_k <= 0:
             return []
         top_k = min(top_k, 20)
+        await self._ensure_reindexed()
+        where = {"$and": [{"tenant_id": tenant_id}, {"$or": [{"user_id": user_id}, {"access_policy": "tenant"}]}]}
+        try:
+            query_vector = (await self._embed([query], kind="query"))[0]
+        except Exception:
+            logger.exception("Embedding query failed (%s); lexical fallback", self.provider_id)
+            return self._lexical_query(user_id=user_id, tenant_id=tenant_id, query=query, top_k=top_k, where=where)
         if self.collection is not None:
-            result = self.collection.query(
-                query_embeddings=[_embedding(query)],
-                n_results=top_k,
-                where={"$and": [{"tenant_id": tenant_id}, {"$or": [{"user_id": user_id}, {"access_policy": "tenant"}]}]},
-            )
+            result = self.collection.query(query_embeddings=[query_vector], n_results=top_k, where=where)
             documents = (result.get("documents") or [[]])[0]
             metadatas = (result.get("metadatas") or [[]])[0]
             distances = (result.get("distances") or [[]])[0]
             return [{"text": text, "metadata": metadata or {}, "score": 1.0 - float(distance)} for text, metadata, distance in zip(documents, metadatas, distances)]
         with self._lock:
-            records = [
-                record for record in self._fallback_records()
-                if record.get("metadata", {}).get("tenant_id") == tenant_id
-                and (
-                    record.get("metadata", {}).get("user_id") == user_id
-                    or record.get("metadata", {}).get("access_policy") == "tenant"
-                )
-            ]
-        query_vector = _embedding(query)
-        ranked = sorted((({**record, "score": _cosine(query_vector, record.get("embedding", _embedding(str(record.get("text", "")))))} for record in records)), key=lambda item: float(item["score"]), reverse=True)
+            records = self._scoped_fallback(user_id, tenant_id)
+        ranked = sorted(
+            ({**record, "score": _cosine(query_vector, record["embedding"]) if record.get("embedding") and len(record["embedding"]) == len(query_vector) else 0.0} for record in records),
+            key=lambda item: float(item["score"]), reverse=True,
+        )
         return [{"text": record.get("text", ""), "metadata": record.get("metadata", {}), "score": record.get("score", 0.0)} for record in ranked[:top_k]]
+
+    def _scoped_fallback(self, user_id: str, tenant_id: str) -> list[dict[str, object]]:
+        return [
+            record for record in self._fallback_records()
+            if record.get("metadata", {}).get("tenant_id") == tenant_id
+            and (record.get("metadata", {}).get("user_id") == user_id or record.get("metadata", {}).get("access_policy") == "tenant")
+        ]
+
+    def _lexical_query(self, *, user_id: str, tenant_id: str, query: str, top_k: int, where: dict) -> list[dict[str, object]]:
+        lexical = LexicalEmbeddingProvider()
+        query_vector = lexical.embed([query], kind="query")[0]
+        if self.collection is not None:
+            data = self.collection.get(where=where, include=["documents", "metadatas"])
+            records = [{"text": t, "metadata": m or {}} for t, m in zip(data.get("documents") or [], data.get("metadatas") or [])]
+        else:
+            with self._lock:
+                records = self._scoped_fallback(user_id, tenant_id)
+        ranked = sorted(
+            ({**record, "score": _cosine(query_vector, lexical.embed([str(record.get("text", ""))])[0])} for record in records),
+            key=lambda item: float(item["score"]), reverse=True,
+        )
+        return [{"text": r.get("text", ""), "metadata": r.get("metadata", {}), "score": r.get("score", 0.0)} for r in ranked[:top_k]]
 
 
 class RAGRetriever:
@@ -163,10 +239,10 @@ class RAGRetriever:
             top_k = int(getattr(settings, "RAG_TOP_K", 3) or 3)
         rewritten = await self.rewriter.rewrite(query, conversation)
         results = await self.store.query(user_id=user_id, tenant_id=tenant_id, query=rewritten, top_k=top_k)
-        # Relevance threshold: hashed-embedding scores for unrelated
-        # documents sit near 0.08 while relevant hits score ~0.3-0.6.
-        # Below-threshold chunks must not be cited or fed to the model.
-        min_score = float(getattr(settings, "RAG_MIN_SCORE", 0.2))
+        # Relevance threshold is provider-specific (semantic cosine scores
+        # sit far higher than lexical ones); RAG_MIN_SCORE overrides.
+        configured = getattr(settings, "RAG_MIN_SCORE", None)
+        min_score = float(configured) if configured is not None else float(getattr(getattr(self.store, "provider", None), "default_min_score", 0.2))
         results = [r for r in results if float(r.get("score", 0.0)) >= min_score]
         # Deterministic order + dedupe identical chunks so repeated asks
         # see the same evidence (consistency) and context stays small.

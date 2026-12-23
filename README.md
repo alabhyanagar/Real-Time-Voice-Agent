@@ -66,6 +66,10 @@ The browser voice/text pipeline (Silero VAD, Deepgram STT, LLM, TTS
 playback), session memory, RAG upload/citations, and the tool
 confirmation framework are implemented, but note the defaults:
 
+- Knowledge-base search is semantic only with an embedding key
+  (`GEMINI_API_KEY` or `NVIDIA_NIM_API_KEY`) or local
+  sentence-transformers installed; otherwise it falls back to offline
+  keyword-style matching. `/api/v1/capabilities` reports which is active.
 - Tools are **off by default** (`TOOLS_ENABLED=false`); a fresh clone
   is a tool-free voice/text chat.
 - Without provider keys in `.env` (Deepgram, Groq or another LLM,
