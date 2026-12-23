@@ -234,7 +234,8 @@ class GoogleWorkspaceService:
         if page_token:
             params["pageToken"] = page_token
         payload = self._request("GET", f"/calendar/v3/calendars/{calendar_id}/events", scope=CALENDAR_READ_SCOPE, params=params)
-        return json.dumps({"calendar_id": calendar_id, "items": payload.get("items", [])[:max_results], "next_page_token": payload.get("nextPageToken"), "retrieved_at": datetime.now(timezone.utc).isoformat()}, separators=(",", ":"))
+        items = [i for i in payload.get("items", []) if str(i.get("status", "")).lower() != "cancelled"]
+        return json.dumps({"calendar_id": calendar_id, "time_min": time_min, "time_max": time_max, "items": items[:max_results], "next_page_token": payload.get("nextPageToken"), "retrieved_at": datetime.now(timezone.utc).isoformat()}, separators=(",", ":"))
 
     def calendar_freebusy(self, *, time_min: str, time_max: str, calendar_ids: list[str]) -> str:
         self._validate_time(time_min)
@@ -316,6 +317,23 @@ class GoogleWorkspaceService:
                 scope=CALENDAR_EVENTS_SCOPE,
             )
             duplicate = True
+            if str(payload.get("status", "")).lower() == "cancelled":
+                # Recreating an event that was created then cancelled: the
+                # deterministic ID collides with the cancelled tombstone.
+                # Insert a fresh event under a new ID instead of reporting
+                # the cancelled one as scheduled.
+                fresh_id = "va" + hashlib.sha256((identity + "|" + uuid4().hex).encode()).hexdigest()[:40]
+                body["id"] = fresh_id
+                if add_google_meet:
+                    body["conferenceData"]["createRequest"]["requestId"] = fresh_id
+                payload = self._request(
+                    "POST",
+                    f"/calendar/v3/calendars/{quote(calendar_id, safe='@._-')}/events",
+                    scope=CALENDAR_EVENTS_SCOPE,
+                    params=params or None,
+                    json_body=body,
+                )
+                duplicate = False
         return json.dumps(
             {
                 "event_id": payload.get("id"),
@@ -325,6 +343,8 @@ class GoogleWorkspaceService:
                 "meet_link": payload.get("hangoutLink"),
                 "event": payload,
                 "duplicate_prevented": duplicate,
+                "status": payload.get("status", "confirmed"),
+                "guidance": ("This event already existed; tell the user it was already scheduled, do not claim you just created it." if duplicate else "Event created; confirm title and local start/end to the user."),
                 "timezone": tz_name,
                 "created_at": datetime.now(timezone.utc).isoformat(),
             },

@@ -31,6 +31,9 @@ SYSTEM_PROMPT = (
     "Spoken filenames like 'hello dot t x t' mean hello.txt; pass the filename as heard and the tools normalize and fuzzy-match it. "
     "If a delete/read reports file not found, tell the user it was not found (or already deleted, if the tool says so), list the current files from the tool result, and ask which one they mean. "
     "For 'how long until / how much time is left' use time_difference with start='now' and the event start ISO from the calendar tool; never compute time differences or durations mentally. "
+    "Confirmation-gated tools (send email, create/update/cancel event, create/patch/delete file, delete KB document): call the tool directly without verbally pre-confirming; the system shows and speaks the exact arguments and asks approval. Never ask 'should I send/create/delete?' yourself first. "
+    "For calendar create results, check status and duplicate_prevented: only say scheduled when status is confirmed; if duplicate_prevented, say it already existed. To cancel by title, list a wide window around the date first and cancel by the returned event ID; if list returns none, say not found in that window. "
+    "When creating a workspace file, content must be exactly what the user asked to put in it (including a following turn like 'saying hello'); never use placeholder text like 'This file was created as requested'. "
     "A contact with an empty phone has no phone number returned by Google; phone numbers are only available for saved contacts, not Other Contacts—say that instead of claiming the person has no number."
 )
 

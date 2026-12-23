@@ -347,7 +347,7 @@ class PipelineOrchestrator:
             except Exception as exc:
                 if attempt == 0 and ("429" in str(exc) or "rate_limit" in str(exc).lower()):
                     wait = parse_retry_after_seconds(str(exc), default=1.5)
-                    logger.warning("Confirmation summary hit rate limit; retrying once after %.1fs.", wait)
+                    logger.warning("Post-confirmation summary hit rate limit; retrying once after %.1fs.", wait)
                     await asyncio.sleep(wait)
                     continue
                 logger.error("Confirmation resolution failed: %s", exc)
@@ -359,6 +359,11 @@ class PipelineOrchestrator:
                 await self._speak_text(fallback, turn_id=turn_id)
                 return
         if result is None:
+            if getattr(self.llm, "tools_enabled", False):
+                # Tools work; this confirmation was already resolved/expired
+                # (e.g. double approve). Do not show a false disabled banner.
+                logger.info("Confirmation %s already resolved or expired; ignoring.", confirmation_id)
+                return
             await self._send_event(ErrorEvent(session_id=self._session_id(), turn_id=turn_id, code="TOOLS_DISABLED", message="Tool execution is disabled."))
             return
         status = "completed" if result.status == "success" else "failed"
