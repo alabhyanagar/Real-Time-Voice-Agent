@@ -12,6 +12,7 @@ from langchain_core.tools import tool
 
 from backend.memory.rag import get_default_retriever
 from backend.tools.context import current_tool_context
+from backend.tools.workspace_tools import fuzzy_filename_match, normalize_spoken_filename
 
 
 def _identity() -> tuple[str, str]:
@@ -36,10 +37,17 @@ async def knowledge_base_delete(filename_or_source_id: str) -> str:
     store = get_default_retriever().store
     documents = await store.list_sources(user_id=user_id, tenant_id=tenant_id)
     target = filename_or_source_id.strip().lower()
+    normalized = normalize_spoken_filename(filename_or_source_id).lower()
     matches = [
         doc for doc in documents
-        if str(doc["source_id"]).lower() == target or str(doc["filename"]).lower() == target
+        if str(doc["source_id"]).lower() == target or str(doc["filename"]).lower() in {target, normalized}
     ]
+    if not matches:
+        fuzzy = fuzzy_filename_match(
+            filename_or_source_id, [str(doc["filename"]) for doc in documents]
+        )
+        if fuzzy:
+            matches = [doc for doc in documents if str(doc["filename"]) == fuzzy]
     if not matches:
         names = ", ".join(str(doc["filename"]) for doc in documents) or "none uploaded"
         return f"Error: no knowledge-base document matches '{filename_or_source_id}'. Uploaded documents: {names}."

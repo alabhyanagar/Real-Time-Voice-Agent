@@ -27,6 +27,9 @@ SYSTEM_PROMPT = (
     "Never call knowledge_base_delete for a workspace file or workspace_delete_file for an uploaded document. "
     "For delete/remove, target the system and file most recently discussed; a bare 'delete' after discussing workspace files means those workspace files, not a knowledge-base document from earlier context, and never assume a filename from stale context. "
     "If it is genuinely ambiguous which file or system the user means, ask which one before calling any delete tool. "
+    "You do have permission to delete workspace files with workspace_delete_file (confirmation-gated, reversible trash) and knowledge-base documents with knowledge_base_delete; never claim you lack permission or tell the user to use a file manager or UI instead. "
+    "Spoken filenames like 'hello dot t x t' mean hello.txt; pass the filename as heard and the tools normalize and fuzzy-match it. "
+    "If a delete/read reports file not found, tell the user it was not found (or already deleted, if the tool says so), list the current files from the tool result, and ask which one they mean. "
     "For 'how long until / how much time is left' use time_difference with start='now' and the event start ISO from the calendar tool; never compute time differences or durations mentally. "
     "A contact with an empty phone has no phone number returned by Google; phone numbers are only available for saved contacts, not Other Contacts—say that instead of claiming the person has no number."
 )

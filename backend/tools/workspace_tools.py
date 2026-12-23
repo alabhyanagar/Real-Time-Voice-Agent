@@ -7,6 +7,7 @@ import shutil
 import tempfile
 import uuid
 import subprocess
+import re
 from fnmatch import fnmatch
 from datetime import datetime
 from pathlib import Path
@@ -18,6 +19,76 @@ from backend.core.config import settings
 
 class WorkspaceToolError(ValueError):
     """Raised when a workspace request is not safe or cannot be completed."""
+
+
+_SPOKEN_EXTENSIONS = {
+    "t x t": "txt", "text": "txt", "m d": "md", "markdown": "md",
+    "j s o n": "json", "p d f": "pdf", "p y": "py", "python": "py",
+    "c s v": "csv", "h t m l": "html", "j s": "js",
+}
+
+
+def normalize_spoken_filename(value: str) -> str:
+    """Normalize a filename as spoken/transcribed by STT to its written form.
+
+    'hello dot t x t' / 'hello dot txt' / 'hello . txt' -> 'hello.txt';
+    'meeting notes dot m d' -> 'meeting notes.md' (fuzzy matching against
+    the actual listing then resolves spaces vs underscores etc.).
+    Directory components are preserved.
+    """
+    text = (value or "").strip().strip("'\"")
+    text = re.sub(r"\s+file\s*$", "", text, flags=re.I)
+    text = re.sub(r"\s+dot\s+", ".", text, flags=re.I)
+    text = re.sub(r"\s+underscore\s+", "_", text, flags=re.I)
+    text = re.sub(r"\s+(?:hyphen|dash)\s+", "-", text, flags=re.I)
+    text = re.sub(r"\s*\.\s*", ".", text)
+    text = re.sub(r"\s*/\s*", "/", text)
+    # Spelled-out or spoken extension after the final dot.
+    if "." in text.rsplit("/", 1)[-1]:
+        stem, _, ext = text.rpartition(".")
+        ext_key = re.sub(r"\s+", " ", ext.strip().lower())
+        if ext_key in _SPOKEN_EXTENSIONS:
+            ext = _SPOKEN_EXTENSIONS[ext_key]
+        elif re.fullmatch(r"(?:[a-z0-9] )+[a-z0-9]", ext_key):
+            ext = ext_key.replace(" ", "")
+        text = f"{stem}.{ext.strip()}"
+    return text.strip()
+
+
+def _filename_key(value: str) -> str:
+    """Comparison key ignoring case, spaces, underscores and hyphens."""
+    return re.sub(r"[\s_\-]+", "", normalize_spoken_filename(value).lower())
+
+
+def fuzzy_filename_match(requested: str, candidates: list[str]) -> str | None:
+    """Best close match for a (possibly misheard) filename, or None.
+
+    Exact normalized/key matches win; otherwise a unique high-similarity
+    match (e.g. STT 'hello.dxt' -> 'hello.txt'). Ambiguous near-ties
+    return None so the caller can ask instead of guessing.
+    """
+    if not candidates:
+        return None
+    normalized = normalize_spoken_filename(requested)
+    for candidate in candidates:
+        if candidate.lower() == normalized.lower():
+            return candidate
+    req_key = _filename_key(requested)
+    key_matches = [c for c in candidates if _filename_key(c) == req_key]
+    if len(key_matches) == 1:
+        return key_matches[0]
+    if len(key_matches) > 1:
+        return None
+    scored = sorted(
+        ((difflib.SequenceMatcher(None, req_key, _filename_key(c)).ratio(), c) for c in candidates),
+        reverse=True,
+    )
+    best_score, best = scored[0]
+    if best_score < 0.8:
+        return None
+    if len(scored) > 1 and scored[1][0] >= best_score - 0.03:
+        return None
+    return best
 
 
 class WorkspaceService:
@@ -68,8 +139,64 @@ class WorkspaceService:
         allowed = {value.lower() if value.startswith(".") else f".{value.lower()}" for value in settings.WORKSPACE_ALLOWED_EXTENSIONS}
         return not allowed or not path.suffix or path.suffix.lower() in allowed
 
+
+    def _workspace_file_names(self, root: Path, *, include_hidden: bool = False) -> list[str]:
+        names = []
+        trash = (root / settings.WORKSPACE_TRASH_DIR).resolve()
+        for item in sorted(root.rglob("*"), key=lambda v: v.as_posix().lower()):
+            try:
+                if item.is_symlink() or not item.is_file():
+                    continue
+                resolved = item.resolve()
+                if resolved == trash or trash in resolved.parents:
+                    continue
+                relative = item.relative_to(root)
+                if (not include_hidden and self._is_hidden(relative)) or self._is_secret(relative):
+                    continue
+                names.append(relative.as_posix())
+            except (OSError, ValueError):
+                continue
+        return names
+
+    def _trashed_file_names(self, root: Path) -> list[str]:
+        trash = root / settings.WORKSPACE_TRASH_DIR
+        if not trash.is_dir() or trash.is_symlink():
+            return []
+        names = []
+        for item in trash.iterdir():
+            if item.is_file():
+                # Stored as <timestamp>_<uuid>_<original name>.
+                parts = item.name.split("_", 2)
+                names.append(parts[2] if len(parts) == 3 else item.name)
+        return names
+
+    def _file_not_found_error(self, root: Path, requested: str, *, include_hidden: bool = False) -> WorkspaceToolError:
+        normalized = normalize_spoken_filename(requested)
+        current = self._workspace_file_names(root, include_hidden=include_hidden)
+        listing = ", ".join(current[:50]) if current else "none"
+        trashed = [name for name in self._trashed_file_names(root)
+                   if _filename_key(name) == _filename_key(normalized)]
+        already = " It is already in the workspace trash (previously deleted)." if trashed else ""
+        return WorkspaceToolError(
+            f"File not found in workspace: '{normalized}'.{already} "
+            f"Current workspace files: {listing}. "
+            "Report this listing to the user and ask which file they mean; "
+            "do not claim you lack permission to delete workspace files."
+        )
+
+    def _resolve_existing_relative(self, root: Path, relative_path: str, *, include_hidden: bool) -> str:
+        """Map a spoken/misheard filename to an actual workspace file."""
+        normalized = normalize_spoken_filename(relative_path)
+        requested = self._safe_relative_path(normalized)
+        if (root / requested).is_file() and not (root / requested).is_symlink():
+            return requested.as_posix()
+        match = fuzzy_filename_match(normalized, self._workspace_file_names(root, include_hidden=include_hidden))
+        return match if match else normalized
+
     def _resolve_target(self, workspace_root: str, relative_path: str, *, include_hidden: bool, kind: str) -> tuple[str, Path, Path]:
         root_id, root = self._select_root(workspace_root)
+        if kind == "file":
+            relative_path = self._resolve_existing_relative(root, relative_path, include_hidden=include_hidden)
         requested = self._safe_relative_path(relative_path)
         original = root / requested
         target = original.resolve()
@@ -77,12 +204,12 @@ class WorkspaceService:
             raise WorkspaceToolError("Workspace path resolves outside the configured root")
         if original.is_symlink() or (not include_hidden and self._is_hidden(requested)) or self._is_secret(requested):
             raise WorkspaceToolError("Hidden and symlink workspace paths are not available")
-        if kind == "file" and not self._extension_allowed(requested):
+        if kind == "file" and target.is_file() and not self._extension_allowed(requested):
             raise WorkspaceToolError("File extension is not allowed")
         if kind == "directory" and (not target.exists() or not target.is_dir()):
             raise WorkspaceToolError("Workspace path is not an accessible directory")
         if kind == "file" and (not target.exists() or not target.is_file()):
-            raise WorkspaceToolError("Workspace path is not an accessible file")
+            raise self._file_not_found_error(root, relative_path, include_hidden=include_hidden)
         return root_id, root, target
 
     def search(
@@ -97,7 +224,7 @@ class WorkspaceService:
         max_results: int = 50,
         case_sensitive: bool = False,
     ) -> str:
-        query = query.strip()
+        query = normalize_spoken_filename(query.strip()) if (" dot " in query.lower() or "." in query) else query.strip()
         if not query:
             raise WorkspaceToolError("Search query cannot be empty")
         if max_results <= 0:
@@ -108,6 +235,7 @@ class WorkspaceService:
             for extension in file_extensions
         }
         needle = query if case_sensitive else query.lower()
+        fuzzy_name = fuzzy_filename_match(query, self._workspace_file_names(root, include_hidden=include_hidden))
         candidates = target.rglob("*") if recursive else target.iterdir()
         results = []
         truncated = False
@@ -125,7 +253,7 @@ class WorkspaceService:
                     break
                 relative = item.relative_to(root).as_posix()
                 filename = item.name if case_sensitive else item.name.lower()
-                if needle in filename:
+                if needle in filename or (fuzzy_name and relative == fuzzy_name):
                     results.append({"path": relative, "match_type": "filename", "line_number": None, "snippet": item.name})
                     if len(results) >= min(max_results, self.max_results):
                         continue
@@ -248,14 +376,16 @@ class WorkspaceService:
 
     def _resolve_write_target(self, workspace_root: str, relative_path: str, *, include_hidden: bool, must_exist: bool = False) -> tuple[str, Path, Path]:
         root_id, root = self._select_root(workspace_root)
+        if must_exist:
+            relative_path = self._resolve_existing_relative(root, relative_path, include_hidden=include_hidden)
         requested = self._safe_relative_path(relative_path)
         if requested == Path("."):
             raise WorkspaceToolError("A file path is required")
         if not include_hidden and self._is_hidden(requested) or self._is_secret(requested):
             raise WorkspaceToolError("Hidden or secret workspace paths are not available")
-        if not self._extension_allowed(requested):
-            raise WorkspaceToolError("File extension is not allowed")
         original = root / requested
+        if not self._extension_allowed(requested) and (not must_exist or original.is_file()):
+            raise WorkspaceToolError("File extension is not allowed")
         if original.exists() and original.is_symlink():
             raise WorkspaceToolError("Symlink workspace paths are not available")
         target = original.resolve()
@@ -267,7 +397,7 @@ class WorkspaceService:
         if not parent.exists() or not parent.is_dir() or parent.is_symlink():
             raise WorkspaceToolError("Workspace parent directory is unavailable")
         if must_exist and (not target.exists() or not target.is_file()):
-            raise WorkspaceToolError("Workspace path is not an accessible file")
+            raise self._file_not_found_error(root, relative_path, include_hidden=include_hidden)
         return root_id, root, target
 
     @staticmethod
@@ -499,7 +629,7 @@ def workspace_rename_file(source_path: str, destination_path: str, workspace_roo
 
 @tool
 def workspace_delete_file(relative_path: str, workspace_root: str = "default", include_hidden: bool = False, idempotency_key: str | None = None) -> str:
-    """Delete a workspace/codebase file on disk (e.g. in demo_workspace) by moving it to reversible trash. Confirmation-gated. Not for knowledge-base uploaded documents."""
+    """Delete a workspace/codebase file on disk (e.g. in demo_workspace) by moving it to reversible trash. Confirmation-gated; spoken names like 'hello dot t x t' are normalized and fuzzy-matched. Not for knowledge-base uploaded documents."""
     return WorkspaceService().delete_file(workspace_root=workspace_root, relative_path=relative_path, include_hidden=include_hidden)
 
 
