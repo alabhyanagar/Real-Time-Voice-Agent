@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 from datetime import datetime, timedelta, timezone
 import hashlib
+import html as html_lib
 import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from urllib.parse import quote
@@ -197,29 +198,127 @@ class GoogleWorkspaceService:
                 return json.dumps({"query": query, **({"note": "No search query given; showing most recent emails."} if not query else {}), "matched_query": variant, "attempted_queries": attempted, "items": items, "next_page_token": payload.get("nextPageToken"), "retrieved_at": datetime.now(timezone.utc).isoformat()}, separators=(",", ":"))
         return json.dumps({"query": query, "matched_query": None, "attempted_queries": attempted, "items": [], "next_page_token": None, "retrieved_at": datetime.now(timezone.utc).isoformat()}, separators=(",", ":"))
 
+    @staticmethod
+    def _headers(payload: dict) -> dict[str, str]:
+        headers_list = (payload.get("payload") or {}).get("headers") or []
+        return {str(h.get("name", "")).lower(): str(h.get("value", "")) for h in headers_list if isinstance(h, dict)}
+
+    @classmethod
+    def _clean_email_body(cls, text: str) -> str:
+        text = html_lib.unescape(text or "")
+        text = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", text)
+        text = re.sub(r"(?i)<br\s*/?>", "\n", text)
+        text = re.sub(r"(?i)</p\s*>", "\n\n", text)
+        text = re.sub(r"<[^>]+>", " ", text)
+        lines = []
+        for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+            stripped = line.strip()
+            if stripped.startswith(">"):
+                continue
+            if re.match(r"(?i)^on .+ wrote:$", stripped):
+                break
+            if stripped in {"--", "-- ", "___"}:
+                break
+            if re.match(r"(?i)^(sent from my|get outlook for|unsubscribe\b)", stripped):
+                continue
+            lines.append(stripped)
+        cleaned = "\n".join(lines)
+        cleaned = re.sub(r"[ \t]+", " ", cleaned)
+        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+        return cleaned
+
+    @classmethod
+    def _extract_body(cls, payload: dict) -> str:
+        plain: list[str] = []
+        html_parts: list[str] = []
+        def walk(part: dict) -> None:
+            mime = str(part.get("mimeType", ""))
+            data = (part.get("body") or {}).get("data")
+            if data and mime in {"text/plain", "text/html"}:
+                try:
+                    decoded = base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)).decode("utf-8", "replace")
+                except Exception:
+                    decoded = ""
+                (plain if mime == "text/plain" else html_parts).append(decoded)
+            for child in part.get("parts") or []:
+                if isinstance(child, dict):
+                    walk(child)
+        walk(payload.get("payload") or {})
+        return cls._clean_email_body("\n".join(plain) if plain else "\n".join(html_parts))
+
+    @staticmethod
+    def _urgent_score(subject: str, snippet: str) -> int:
+        text = f"{subject} {snippet}".lower()
+        words = ("urgent", "asap", "action required", "deadline", "overdue", "important", "security alert", "verify", "payment due", "expires")
+        return sum(2 if w in subject.lower() else 1 for w in words if w in text)
+
+    def _message_compact(self, payload: dict, *, include_body: bool = False, body_limit: int = 3000) -> dict:
+        headers = self._headers(payload)
+        compact = {
+            "id": payload.get("id"), "thread_id": payload.get("threadId"),
+            "from": headers.get("from", ""), "to": headers.get("to", ""),
+            "subject": headers.get("subject", ""), "date": headers.get("date", ""),
+            "snippet": re.sub(r"\s+", " ", str(payload.get("snippet", ""))).strip()[:300],
+            "message_id_header": headers.get("message-id", ""),
+            "references": headers.get("references", ""),
+            "unread": "UNREAD" in (payload.get("labelIds") or []),
+        }
+        if include_body:
+            body = self._extract_body(payload)
+            compact["body"] = body[:body_limit]
+            compact["body_truncated"] = len(body) > body_limit
+            if compact["body_truncated"]:
+                compact["guidance"] = "Body truncated for voice; read this much and offer to continue with the rest."
+        return compact
+
     def gmail_read(self, *, message_id: str, include_body: bool = False) -> str:
         if not message_id or len(message_id) > 200 or "/" in message_id:
             raise GoogleToolError("Invalid Gmail message ID")
-        params = {"format": "full" if include_body else "metadata", "metadataHeaders": ["From", "To", "Subject", "Date"]}
+        params = {"format": "full" if include_body else "metadata", "metadataHeaders": ["From", "To", "Subject", "Date", "Message-ID", "References"]}
         payload = self._request("GET", f"/gmail/v1/users/me/messages/{quote(message_id, safe='')}", scope=GMAIL_READ_SCOPE, params=params)
-        headers_list = (payload.get("payload") or {}).get("headers") or []
-        headers = {str(h.get("name", "")).lower(): str(h.get("value", "")) for h in headers_list if isinstance(h, dict)}
-        compact = {
-            "id": payload.get("id", message_id),
-            "threadId": payload.get("threadId"),
-            "from": headers.get("from", ""),
-            "to": headers.get("to", ""),
-            "subject": headers.get("subject", ""),
-            "date": headers.get("date", ""),
-            "snippet": str(payload.get("snippet", ""))[:500],
-        }
-        return json.dumps({"message": compact, "retrieved_at": datetime.now(timezone.utc).isoformat()}, separators=(",", ":"))
+        return json.dumps({"message": self._message_compact(payload, include_body=include_body), "retrieved_at": datetime.now(timezone.utc).isoformat()}, separators=(",", ":"))
+
+    def gmail_inbox_summary(self, *, max_results: int = 10, unread_only: bool = True) -> str:
+        max_results = max(1, min(int(max_results or 10), 15))
+        query = "in:inbox is:unread" if unread_only else "in:inbox"
+        found = json.loads(self.gmail_search(query=query, max_results=max_results))
+        items = []
+        for item in found.get("items", [])[:max_results]:
+            try:
+                msg = json.loads(self.gmail_read(message_id=item["id"])).get("message", {})
+            except Exception:
+                continue
+            score = self._urgent_score(msg.get("subject", ""), msg.get("snippet", ""))
+            items.append({
+                "id": msg.get("id"), "thread_id": msg.get("thread_id"),
+                "from": msg.get("from", ""), "subject": msg.get("subject", "") or "(No subject)",
+                "date": msg.get("date", ""), "gist": msg.get("snippet", "")[:180],
+                "urgent": score > 0, "_score": score,
+            })
+        items.sort(key=lambda x: -x["_score"])
+        for item in items:
+            item.pop("_score", None)
+        return json.dumps({
+            "count": len(items), "unread_only": unread_only, "items": items,
+            "guidance": "Summarize only these emails: count first, urgent-looking first, then sender + subject + one-line gist each. Never invent content beyond gist. If count is 0, say no unread email found." if unread_only else "Summarize only these emails: count, sender + subject + one-line gist. Never invent content beyond gist.",
+            "retrieved_at": datetime.now(timezone.utc).isoformat(),
+        }, separators=(",", ":"))
+
+    def gmail_read_aloud(self, *, query: str = "") -> str:
+        query = (query or "").strip()[:500]
+        found = json.loads(self.gmail_search(query=query, max_results=1))
+        items = found.get("items", [])
+        if not items:
+            return json.dumps({"found": False, "query": query, "guidance": "No matching email found; say so honestly, do not invent one."}, separators=(",", ":"))
+        result = json.loads(self.gmail_read(message_id=items[0]["id"], include_body=True))
+        result["found"] = True
+        result["guidance"] = "Read aloud: sender, subject, then body exactly as given. If body_truncated, offer to continue."
+        return json.dumps(result, separators=(",", ":"))
 
     def gmail_summarize(self, *, message_id: str) -> str:
         result = json.loads(self.gmail_read(message_id=message_id, include_body=True))
-        payload = result.get("message", {}).get("payload", {})
-        headers = {item.get("name", "").lower(): item.get("value", "") for item in payload.get("headers", [])}
-        return json.dumps({"message_id": message_id, "subject": headers.get("subject"), "from": headers.get("from"), "summary": "Thread summary requires a configured summarization model; metadata and body were retrieved.", "retrieved_at": result.get("retrieved_at")}, separators=(",", ":"))
+        msg = result.get("message", {})
+        return json.dumps({"message_id": message_id, "subject": msg.get("subject"), "from": msg.get("from"), "date": msg.get("date"), "body": msg.get("body", "")[:3000], "guidance": "Summarize only this body; never invent email content.", "retrieved_at": result.get("retrieved_at")}, separators=(",", ":"))
 
     def calendar_list(self, *, time_min: str, time_max: str | None = None, calendar_id: str = "primary", max_results: int = 10, page_token: str | None = None) -> str:
         time_min = self._normalize_time(time_min)
@@ -245,17 +344,41 @@ class GoogleWorkspaceService:
         payload = self._request("POST", "/calendar/v3/freeBusy", scope=CALENDAR_FREEBUSY_SCOPE, json_body={"timeMin": time_min, "timeMax": time_max, "items": [{"id": item} for item in calendar_ids]})
         return json.dumps({"time_min": time_min, "time_max": time_max, "calendars": payload.get("calendars", {}), "retrieved_at": datetime.now(timezone.utc).isoformat()}, separators=(",", ":"))
 
-    def gmail_draft(self, *, to: str, subject: str, body: str, cc: str | None = None, bcc: str | None = None) -> str:
+    def gmail_draft(self, *, to: str, subject: str, body: str, cc: str | None = None, bcc: str | None = None, thread_id: str | None = None, in_reply_to: str | None = None, references: str | None = None) -> str:
         resolved_to = self._resolve_recipient(to)
-        raw = self._mime_message(to=resolved_to, subject=subject, body=body, cc=self._resolve_recipient(cc) if cc else None, bcc=self._resolve_recipient(bcc) if bcc else None)
-        payload = self._request("POST", "/gmail/v1/users/me/drafts", scope=GMAIL_COMPOSE_SCOPE, json_body={"message": {"raw": raw}})
-        return json.dumps({"draft": payload, "created_at": datetime.now(timezone.utc).isoformat()}, separators=(",", ":"))
+        raw = self._mime_message(to=resolved_to, subject=subject, body=body, cc=self._resolve_recipient(cc) if cc else None, bcc=self._resolve_recipient(bcc) if bcc else None, in_reply_to=in_reply_to, references=references)
+        message: dict = {"raw": raw}
+        if thread_id:
+            message["threadId"] = thread_id
+        payload = self._request("POST", "/gmail/v1/users/me/drafts", scope=GMAIL_COMPOSE_SCOPE, json_body={"message": message})
+        return json.dumps({"draft": payload, "to": resolved_to, "subject": subject, "created_at": datetime.now(timezone.utc).isoformat()}, separators=(",", ":"))
 
-    def gmail_send(self, *, to: str, subject: str, body: str, cc: str | None = None, bcc: str | None = None) -> str:
+    def gmail_send(self, *, to: str, subject: str, body: str, cc: str | None = None, bcc: str | None = None, thread_id: str | None = None, in_reply_to: str | None = None, references: str | None = None) -> str:
         resolved_to = self._resolve_recipient(to)
-        raw = self._mime_message(to=resolved_to, subject=subject, body=body, cc=self._resolve_recipient(cc) if cc else None, bcc=self._resolve_recipient(bcc) if bcc else None)
-        payload = self._request("POST", "/gmail/v1/users/me/messages/send", scope=GMAIL_SEND_SCOPE, json_body={"raw": raw})
-        return json.dumps({"message": payload, "to": resolved_to, "sent_at": datetime.now(timezone.utc).isoformat()}, separators=(",", ":"))
+        raw = self._mime_message(to=resolved_to, subject=subject, body=body, cc=self._resolve_recipient(cc) if cc else None, bcc=self._resolve_recipient(bcc) if bcc else None, in_reply_to=in_reply_to, references=references)
+        message: dict = {"raw": raw}
+        if thread_id:
+            message["threadId"] = thread_id
+        payload = self._request("POST", "/gmail/v1/users/me/messages/send", scope=GMAIL_SEND_SCOPE, json_body=message)
+        return json.dumps({"message": payload, "to": resolved_to, "subject": subject, "sent_at": datetime.now(timezone.utc).isoformat()}, separators=(",", ":"))
+
+    def gmail_reply(self, *, message_id: str, to: str, subject: str, body: str, draft_only: bool = False) -> str:
+        original = {}
+        if GMAIL_READ_SCOPE in self.granted_scopes:
+            original = json.loads(self.gmail_read(message_id=message_id)).get("message", {})
+        recipient = self._extract_email(original.get("from", "")) or to
+        orig_subject = (original.get("subject") or subject or "").strip()
+        reply_subject = orig_subject if orig_subject.lower().startswith("re:") else f"Re: {orig_subject or '(No subject)'}"
+        message_id_header = original.get("message_id_header") or None
+        references = " ".join(x for x in [original.get("references", ""), message_id_header or ""] if x).strip() or None
+        thread_id = original.get("thread_id")
+        if draft_only:
+            result = json.loads(self.gmail_draft(to=recipient, subject=reply_subject, body=body, thread_id=thread_id, in_reply_to=message_id_header, references=references))
+            result.update({"mode": "draft", "in_reply_to_message_id": message_id})
+            return json.dumps(result, separators=(",", ":"))
+        result = json.loads(self.gmail_send(to=recipient, subject=reply_subject, body=body, thread_id=thread_id, in_reply_to=message_id_header, references=references))
+        result.update({"mode": "sent", "in_reply_to_message_id": message_id})
+        return json.dumps(result, separators=(",", ":"))
 
     def calendar_create(
         self,
@@ -748,7 +871,7 @@ class GoogleWorkspaceService:
         cls._parse_time(value)
 
     @classmethod
-    def _mime_message(cls, *, to: str, subject: str, body: str, cc: str | None, bcc: str | None) -> str:
+    def _mime_message(cls, *, to: str, subject: str, body: str, cc: str | None, bcc: str | None, in_reply_to: str | None = None, references: str | None = None) -> str:
         cls._emails([to] + ([cc] if cc else []) + ([bcc] if bcc else []))
         clean_subject = (subject or "").strip() or "(No subject)"
         clean_body = body if (body and body.strip()) else "(No body)"
@@ -759,6 +882,10 @@ class GoogleWorkspaceService:
             lines.insert(1, f"Cc: {cc}")
         if bcc:
             lines.insert(1, f"Bcc: {bcc}")
+        if in_reply_to:
+            lines.append(f"In-Reply-To: {in_reply_to}")
+        if references:
+            lines.append(f"References: {references}")
         return base64.urlsafe_b64encode(("\r\n".join(lines) + "\r\n\r\n" + clean_body).encode()).decode().rstrip("=")
 
 @tool
@@ -783,6 +910,24 @@ def google_gmail_read(message_id: str, include_body: bool = False) -> str:
 def google_gmail_summarize(message_id: str) -> str:
     """Retrieve a Gmail message and return source-linked summary metadata."""
     return GoogleWorkspaceService(granted_scopes={GMAIL_READ_SCOPE}).gmail_summarize(message_id=message_id)
+
+
+@tool
+def google_gmail_inbox_summary(max_results: int = 10, unread_only: bool = True) -> str:
+    """Summarize inbox: recent unread (or recent) emails with sender, subject, one-line gist, urgent-looking first. Use for 'summarize my inbox / what's new in email'."""
+    return GoogleWorkspaceService(granted_scopes={GMAIL_READ_SCOPE}).gmail_inbox_summary(max_results=max_results, unread_only=unread_only)
+
+
+@tool
+def google_gmail_read_aloud(query: str = "") -> str:
+    """Read an email aloud: latest email, or first match for query like 'from:person' or a subject word. Returns clean body text. Use for 'read my latest email / read email from X'."""
+    return GoogleWorkspaceService(granted_scopes={GMAIL_READ_SCOPE}).gmail_read_aloud(query=query)
+
+
+@tool
+def google_gmail_reply(message_id: str, to: str, subject: str, body: str, draft_only: bool = False) -> str:
+    """Reply to an existing Gmail message (threaded). First search/read to get message_id, sender (to) and subject. draft_only=True creates a draft; otherwise sends. Confirmation-gated; arguments shown."""
+    return GoogleWorkspaceService(granted_scopes={GMAIL_SEND_SCOPE, GMAIL_READ_SCOPE}).gmail_reply(message_id=message_id, to=to, subject=subject, body=body, draft_only=draft_only)
 
 
 @tool

@@ -19,6 +19,7 @@ _MAX_BODY = 400
 # tool -> (plain action, [(label, arg_key), ...]) ; missing/empty args skipped.
 _SPECS: dict[str, tuple[str, list[tuple[str, str]]]] = {
     "google_gmail_send": ("Send an email via Gmail", [("To", "to"), ("Cc", "cc"), ("Bcc", "bcc"), ("Subject", "subject"), ("Body", "body")]),
+    "google_gmail_reply": ("Reply to an email via Gmail (draft only if Draft only: yes)", [("To", "to"), ("Subject", "subject"), ("Draft only", "draft_only"), ("Body", "body")]),
     "google_gmail_draft": ("Create a Gmail draft", [("To", "to"), ("Cc", "cc"), ("Subject", "subject"), ("Body", "body")]),
     "graph_mail_send": ("Send an email via Outlook", [("To", "to"), ("Cc", "cc"), ("Subject", "subject"), ("Body", "body")]),
     "graph_mail_draft": ("Create an Outlook draft", [("To", "to"), ("Subject", "subject"), ("Body", "body")]),
