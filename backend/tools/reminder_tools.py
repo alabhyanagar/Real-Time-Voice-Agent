@@ -29,7 +29,7 @@ def _identity() -> tuple[str, str]:
 
 @tool
 async def reminder_create(text: str, when: str) -> str:
-    """Create a reminder: text = what to remind about, when = as the user said it ('in 30 minutes', 'at 6 pm', 'tomorrow at 10 am', ISO). Local timezone. Fires in-app only."""
+    """Create a reminder: text = what to remind about, when = as the user said it ('in ten seconds', 'in 30 minutes', 'at 6 pm', 'tomorrow at 10 am', ISO). Local timezone. Fires in-app only."""
     user_id, tenant_id = _identity()
     return json.dumps(get_reminder_store().create(user_id, tenant_id, text, when),
                       separators=(",", ":"))
@@ -140,7 +140,9 @@ def build_daily_briefing(user_id: str, tenant_id: str, city: str = "",
     return {"date": now.date().isoformat(), "timezone": tz_name,
             "sections": sections, "briefing": briefing[:_BRIEFING_MAX_CHARS],
             "guidance": "Speak the briefing sections in order, briefly. Sections marked "
-                        "unavailable/not_configured must be reported honestly, never invented."}
+                        "unavailable/not_configured must be reported honestly, never invented. "
+                        "Weather is integrated: if weather is not_configured, say set "
+                        "USER_CITY in .env or name a city; never claim no weather integration."}
 
 
 @tool

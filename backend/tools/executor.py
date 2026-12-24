@@ -1,5 +1,6 @@
 """Policy-aware, bounded, idempotent tool execution."""
 import asyncio
+import json
 import time
 from collections.abc import Awaitable, Callable
 from collections import deque
@@ -30,6 +31,7 @@ class ToolExecutor:
         self._idempotent_results: dict[str, ToolResult] = {}
         self._rate_windows: dict[tuple[str, str], deque[float]] = {}
         self._rate_lock = asyncio.Lock()
+        self._declined: dict[tuple, float] = {}
 
     async def _within_rate_limit(self, user_id: str, tool_name: str, limit: int | None) -> bool:
         if limit is None:
@@ -131,6 +133,11 @@ class ToolExecutor:
         await self.audit_log.append(record)
         return record
 
+    @staticmethod
+    def _decline_key(request: ToolCallRequest, context: ToolContext) -> tuple:
+        return (context.user_id, context.session_id, context.turn_id, request.tool_name,
+                json.dumps(request.arguments, sort_keys=True, default=str))
+
     async def execute(self, request: ToolCallRequest, context: ToolContext, *, confirmed: bool = False) -> ToolResult:
         try:
             definition = self.registry.get(request.tool_name)
@@ -156,6 +163,14 @@ class ToolExecutor:
             await self._emit({"tool_name": request.tool_name, "call_id": request.call_id, "status": "failed", "detail": decision.reason})
             return ToolResult(tool_name=request.tool_name, call_id=request.call_id, status="denied", error_code="POLICY_DENIED", error_message=decision.reason, audit_id=audit.audit_id)
         if decision.action == "confirm":
+            if self._decline_key(request, context) in self._declined:
+                # User already rejected this exact action this turn; never
+                # re-prompt. Tell the model to stop and ask instead.
+                msg = ("The user declined this exact action in this turn. "
+                       "Do not retry it or ask for approval again; acknowledge "
+                       "the cancellation and ask what they would like instead.")
+                await self._emit({"tool_name": request.tool_name, "call_id": request.call_id, "status": "failed", "detail": "User declined tool confirmation"})
+                return ToolResult(tool_name=request.tool_name, call_id=request.call_id, status="cancelled", error_code="CONFIRMATION_DECLINED", error_message=msg)
             confirmation = await self.approvals.find(request.tool_name, request.call_id, context.user_id)
             if confirmation is not None:
                 # A LangGraph node is replayed on resume. Reuse its original
@@ -236,6 +251,9 @@ class ToolExecutor:
             call_id=pending.request.call_id,
             idempotency_key=pending.idempotency_key,
         )
+        self._declined[self._decline_key(request, context)] = time.monotonic()
+        if len(self._declined) > 200:
+            self._declined.pop(next(iter(self._declined)))
         audit = await self._audit(request, context, "cancelled", detail="User declined tool confirmation")
         await self._emit({
             "tool_name": request.tool_name,
@@ -248,6 +266,6 @@ class ToolExecutor:
             call_id=request.call_id,
             status="cancelled",
             error_code="CONFIRMATION_DECLINED",
-            error_message="Tool confirmation was declined",
+            error_message="The user declined this action. Do not retry it or re-ask for approval in this turn; acknowledge the cancellation and ask what they would like instead.",
             audit_id=audit.audit_id,
         )

@@ -151,6 +151,10 @@ class VoiceAgentGraph:
                         resumed = await self.executor.reject_confirmation(result.confirmation_id or "", context)
                     self._last_confirmation_result = resumed
                     tool_call_count += 1
+                    if resumed.status == "cancelled" and resumed.error_code == "CONFIRMATION_DECLINED":
+                        # Declined: no further tool calls this turn (a retry
+                        # with tweaked args would re-prompt the user).
+                        tool_call_count = max(tool_call_count, self.max_tool_calls)
                     if resumed.status == "success":
                         content = str(resumed.output)
                     else:

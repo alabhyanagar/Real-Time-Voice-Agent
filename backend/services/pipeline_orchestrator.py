@@ -111,6 +111,7 @@ class PipelineOrchestrator:
         self._response_audio_turn: Optional[str] = None
         self._reminder_task: Optional[asyncio.Task] = None
         self._reminder_speech_task: Optional[asyncio.Task] = None
+        self._speak_text_in_progress = 0
 
     async def _safe_send_json(self, data: dict):
         try:
@@ -385,6 +386,13 @@ class PipelineOrchestrator:
         """
         if not message.strip():
             return
+        self._speak_text_in_progress = getattr(self, "_speak_text_in_progress", 0) + 1
+        try:
+            await self._speak_text_inner(message, turn_id=turn_id, emit_text=emit_text)
+        finally:
+            self._speak_text_in_progress = max(0, self._speak_text_in_progress - 1)
+
+    async def _speak_text_inner(self, message: str, *, turn_id: Optional[str] = None, emit_text: bool = True):
         active_turn_id = turn_id or self.turn_id
         self.response_id = str(uuid4())
         audio_started = False
@@ -449,6 +457,15 @@ class PipelineOrchestrator:
             await self._send_state("listening")
         except asyncio.CancelledError:
             logger.info("Confirmation TTS task cancelled cleanly.")
+            # Manual stop / prompt cancel must not leave a stuck SPEAKING
+            # state that the audio-loop recovery then has to force-reset.
+            if not getattr(self, "_closed", False) and self.state in ("SPEAKING", "PROCESSING"):
+                try:
+                    await self._set_state("LISTENING")
+                    await self._send_state("listening")
+                except Exception:
+                    pass
+            raise
         except Exception as exc:
             logger.error("Error speaking confirmation response: %s", exc)
             await self._send_event(ErrorEvent(
@@ -632,8 +649,8 @@ class PipelineOrchestrator:
             task = getattr(self, "current_task", None)
             # Confirmation resolution runs outside current_task; recovering
             # state mid-confirmation caused LISTENING->SPEAKING failures.
-            if getattr(self, "_confirmation_in_progress", 0):
-                pass
+            if getattr(self, "_confirmation_in_progress", 0) or getattr(self, "_speak_text_in_progress", 0):
+                pass  # reminder/confirmation speech runs outside current_task
             elif task is None or task.done():
                 logger.warning("Recovering stuck state %s to LISTENING", self.state)
                 try:

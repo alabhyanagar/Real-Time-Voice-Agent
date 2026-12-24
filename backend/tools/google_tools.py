@@ -886,6 +886,12 @@ class GoogleWorkspaceService:
         value = re.sub(r"^(?:please\s+)?(?:delete|remove|trash|read|download|open|late)\s+(?:the\s+)?(?:file\s+)?",
                        "", value, flags=re.I)
         value = re.sub(r"\s+(?:from|in)\s+(?:google\s+)?drive\.?$", "", value, flags=re.I).strip()
+        # Spoken filename: 'workspace test notes dot t x t' -> '...notes.txt'
+        try:
+            from backend.tools.workspace_tools import normalize_spoken_filename
+            value = normalize_spoken_filename(value)
+        except Exception:
+            pass
         if not value:
             raise GoogleToolError("Tell me the Drive file name or ID.")
         if re.fullmatch(r"[A-Za-z0-9_-]{20,}", value):
@@ -920,19 +926,33 @@ class GoogleWorkspaceService:
                 candidates = payload.get("files", [])
         req_key = _drive_name_key(value)
         req_tokens = {t for t in re.split(r"[^a-z0-9]+", value.lower()) if t}
+        # Extension named by the user must match exactly: asking for
+        # 'workspace-test-notes.txt' must not resolve to workspace.xml or
+        # an extensionless 'test' file.
+        ext_match = re.search(r"\.([a-z0-9]{1,8})$", value.strip().lower())
+        req_ext = ext_match.group(1) if ext_match else ""
+        generic = {"test", "workspace", "document", "doc", "file", "notes", "note", "the", "a", "my"}
+        distinctive = req_tokens - generic - ({req_ext} if req_ext else set())
         scored = []
         for f in candidates:
             name = f.get("name") or ""
             key = _drive_name_key(name)
             if not key or not req_key:
                 continue
+            if req_ext:
+                name_ext_match = re.search(r"\.([a-z0-9]{1,8})$", name.strip().lower())
+                if not name_ext_match or name_ext_match.group(1) != req_ext:
+                    continue
             ratio = SequenceMatcher(None, req_key, key).ratio()
             name_tokens = {t for t in re.split(r"[^a-z0-9]+", name.lower()) if t}
+            if distinctive and not (distinctive & name_tokens) and key != req_key:
+                continue  # generic tokens alone (test/workspace) never match
             if key == req_key:
                 score = 1.0
             elif req_tokens and req_tokens <= name_tokens:
                 score = max(ratio, 0.85)
-            elif key in req_key or req_key in key:
+            elif (key in req_key or req_key in key) and \
+                    min(len(key), len(req_key)) / max(len(key), len(req_key)) >= 0.6:
                 score = max(ratio, 0.82)
             else:
                 score = ratio

@@ -76,12 +76,13 @@ def parse_reminder_time(when: str, now: datetime | None = None) -> datetime:
                 raise ValueError("That time is already past; give a future time.")
             return parsed.astimezone(zone)
     # Relative: in 30 minutes / in two hours / in 1 day
-    m = re.search(r"\bin\s+(\d+(?:\.\d+)?|[a-z-]+)\s*(minutes?|mins?|hours?|hrs?|days?)\b", text)
+    m = re.search(r"\bin\s+(\d+(?:\.\d+)?|[a-z-]+)\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?|days?)\b", text)
     if m:
         amount = float(m.group(1)) if m.group(1)[0].isdigit() else _WORD_NUMBERS.get(m.group(1))
         if amount:
             unit = m.group(2)
-            delta = (timedelta(minutes=amount) if unit.startswith(("min",))
+            delta = (timedelta(seconds=amount) if unit.startswith(("sec",))
+                     else timedelta(minutes=amount) if unit.startswith(("min",))
                      else timedelta(hours=amount) if unit.startswith(("hour", "hr"))
                      else timedelta(days=amount))
             return now + delta
