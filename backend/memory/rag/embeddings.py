@@ -110,13 +110,20 @@ class NvidiaEmbeddingProvider:
 
     def __init__(self, api_key: str, model: str = ""):
         self.api_key = api_key
-        # nv-embedqa-e5-v5 was retired by NVIDIA (HTTP 410 Gone, live
-        # 2026-12-24); nemotron-3-embed-1b is the current hosted model.
-        # A stale RAG_EMBEDDING_MODEL naming the retired model is mapped
+        # nv-embedqa-e5-v5 and nemotron-3-embed-1b were both retired by
+        # NVIDIA (HTTP 410 Gone, live 2026-12-24; the latter reached end
+        # of life 2026-11-23). nemotron-3.5-embed-1b is the current
+        # hosted model (verified against NVIDIA's API reference).
+        # A stale RAG_EMBEDDING_MODEL naming a retired model is mapped
         # to the current default instead of failing every upload.
-        if model in {"nvidia/nv-embedqa-e5-v5", "nv-embedqa-e5-v5"}:
+        if model in {
+            "nvidia/nv-embedqa-e5-v5",
+            "nv-embedqa-e5-v5",
+            "nvidia/nemotron-3-embed-1b",
+            "nemotron-3-embed-1b",
+        }:
             model = ""
-        self.model = model or "nvidia/nemotron-3-embed-1b"
+        self.model = model or "nvidia/nemotron-3.5-embed-1b"
 
     def embed(self, texts: list[str], *, kind: str = "document") -> list[list[float]]:
         import httpx

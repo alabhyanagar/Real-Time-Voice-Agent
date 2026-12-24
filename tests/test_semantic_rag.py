@@ -140,8 +140,10 @@ def test_provider_410_upload_succeeds_lexical_and_status_degraded(tmp_path):
 def test_nvidia_default_model_current_and_retired_mapped():
     from backend.memory.rag.embeddings import NvidiaEmbeddingProvider
 
-    assert NvidiaEmbeddingProvider("k").model == "nvidia/nemotron-3-embed-1b"
-    assert NvidiaEmbeddingProvider("k", "nvidia/nv-embedqa-e5-v5").model == "nvidia/nemotron-3-embed-1b"
+    assert NvidiaEmbeddingProvider("k").model == "nvidia/nemotron-3.5-embed-1b"
+    assert NvidiaEmbeddingProvider("k", "nvidia/nv-embedqa-e5-v5").model == "nvidia/nemotron-3.5-embed-1b"
+    assert NvidiaEmbeddingProvider("k", "nvidia/nemotron-3-embed-1b").model == "nvidia/nemotron-3.5-embed-1b"
+    assert NvidiaEmbeddingProvider("k", "nemotron-3-embed-1b").model == "nvidia/nemotron-3.5-embed-1b"
     assert NvidiaEmbeddingProvider("k", "custom/model").model == "custom/model"
 
 
