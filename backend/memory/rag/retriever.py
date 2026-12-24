@@ -14,7 +14,7 @@ from backend.core.config import settings
 from backend.core.lifecycle import runtime_resources
 
 from .citations import build_cited_context
-from .embeddings import LexicalEmbeddingProvider, provider_identity, select_embedding_provider
+from .embeddings import LexicalEmbeddingProvider, embedding_provider_chain, provider_identity
 from .query_rewriter import QueryRewriter
 
 logger = logging.getLogger(__name__)
@@ -31,8 +31,12 @@ def _cosine(left: list[float], right: list[float]) -> float:
 class RAGStore:
     def __init__(self, *, path: str | None = None, collection_name: str = "voice_agent_documents", max_document_bytes: int | None = None, client: Any | None = None, embedding_provider: Any | None = None):
         self.path = Path(path or settings.CHROMA_PATH)
-        self.provider = select_embedding_provider(embedding_provider)
+        self.chain = embedding_provider_chain(embedding_provider)
+        self._chain_index = 0
+        self.provider = self.chain[0]
         self.provider_id = provider_identity(self.provider)
+        self.primary_provider_id = self.provider_id
+        self.fallback_reason = ""
         # Versioned collection: vectors from different providers/models are
         # never mixed. Legacy unversioned chunks are migrated on first use.
         suffix = hashlib.sha256(self.provider_id.encode()).hexdigest()[:8]
@@ -81,72 +85,98 @@ class RAGStore:
             "degraded": bool(self.degraded_reason),
             "degraded_reason": self.degraded_reason,
             "configured_provider": self.configured_provider_id,
+            "primary_provider": self.primary_provider_id,
+            "effective_provider": self.provider_id,
+            "fallback_reason": self.fallback_reason,
+            "provider_chain": [provider_identity(item) for item in self.chain],
         }
 
     def _collection_name_for(self, provider_id: str) -> str:
         suffix = hashlib.sha256(provider_id.encode()).hexdigest()[:8]
         return f"{self.base_collection_name}_{suffix}"
 
-    async def _degrade_to_lexical(self, reason: str) -> None:
-        """Switch this store to lexical embeddings, migrating stored texts.
+    async def _switch_provider(self, new_provider, reason: str) -> None:
+        """Migrate stored chunks to ``new_provider`` and make it effective.
 
-        A hosted provider failure (e.g. NVIDIA retiring a model -> HTTP
-        410) must never fail an upload or a query. Existing chunk texts
-        are re-embedded lexically into the lexical collection so nothing
-        already uploaded becomes invisible; a later restart retries the
-        configured provider and migrates lexical chunks back.
+        Raises if migration embedding fails, so the caller can try the
+        next provider in the chain.
         """
-        if isinstance(self.provider, LexicalEmbeddingProvider):
-            self.degraded_reason = self.degraded_reason or reason
-            return
-        lexical = LexicalEmbeddingProvider()
-        lexical_id = provider_identity(lexical)
+        new_id = provider_identity(new_provider)
         logger.warning(
-            "Embedding provider %s failed (%s); degrading to lexical fallback",
-            self.provider_id, reason[:500],
+            "Embedding provider %s failed (%s); falling back to %s",
+            self.provider_id, reason[:500], new_id,
         )
-        try:
-            if self.collection is not None and self._chroma is not None:
-                data = self.collection.get(include=["documents", "metadatas"])
-                ids = data.get("ids") or []
-                docs = data.get("documents") or []
-                metas = data.get("metadatas") or []
-                target = self._chroma.get_or_create_collection(
-                    name=self._collection_name_for(lexical_id),
-                    metadata={"hnsw:space": "cosine", "embedding_provider": lexical_id},
+        if self.collection is not None and self._chroma is not None:
+            data = self.collection.get(include=["documents", "metadatas"])
+            ids = data.get("ids") or []
+            docs = [str(d) for d in (data.get("documents") or [])]
+            metas = data.get("metadatas") or []
+            vectors = await asyncio.to_thread(new_provider.embed, docs) if docs else []
+            target = self._chroma.get_or_create_collection(
+                name=self._collection_name_for(new_id),
+                metadata={"hnsw:space": "cosine", "embedding_provider": new_id},
+            )
+            if ids:
+                target.upsert(
+                    ids=[str(i) for i in ids],
+                    documents=docs,
+                    metadatas=[{**(m or {}), "embedding_provider": new_id} for m in metas],
+                    embeddings=vectors,
                 )
-                if ids:
-                    target.upsert(
-                        ids=[str(i) for i in ids],
-                        documents=[str(d) for d in docs],
-                        metadatas=[{**(m or {}), "embedding_provider": lexical_id} for m in metas],
-                        embeddings=lexical.embed([str(d) for d in docs]),
-                    )
-                self.collection = target
-                self.collection_name = self._collection_name_for(lexical_id)
-            else:
+            self.collection = target
+            self.collection_name = self._collection_name_for(new_id)
+        else:
+            with self._lock:
+                records = self._fallback_records()
+            if records:
+                vectors = await asyncio.to_thread(
+                    new_provider.embed, [str(r.get("text", "")) for r in records]
+                )
+                for record, vector in zip(records, vectors):
+                    record["embedding"] = vector
+                    record.setdefault("metadata", {})["embedding_provider"] = new_id
                 with self._lock:
-                    records = self._fallback_records()
-                    for record, vector in zip(records, lexical.embed([str(r.get("text", "")) for r in records])):
-                        record["embedding"] = vector
-                        record.setdefault("metadata", {})["embedding_provider"] = lexical_id
-                    if records:
-                        self._write_fallback(records)
-        except Exception:
-            logger.exception("Lexical degradation migration failed; continuing lexically")
-        self.provider = lexical
-        self.provider_id = lexical_id
+                    self._write_fallback(records)
+        self.provider = new_provider
+        self.provider_id = new_id
         self.degraded_reason = reason[:500]
+        self.fallback_reason = reason[:500]
         self._reindexed = True
 
     async def _embed_or_degrade(self, texts: list[str], *, kind: str = "document") -> list[list[float]]:
-        try:
-            return await self._embed(texts, kind=kind)
-        except Exception as exc:
-            if isinstance(self.provider, LexicalEmbeddingProvider):
-                raise
-            await self._degrade_to_lexical(str(exc) or exc.__class__.__name__)
-            return await self._embed(texts, kind=kind)
+        """Embed, walking the provider chain on failure before lexical.
+
+        Gemini primary -> configured local llama.cpp/Ollama/etc -> lexical
+        (always last in the chain). Stored chunks migrate to whichever
+        provider ends up effective.
+        """
+        while True:
+            try:
+                return await self._embed(texts, kind=kind)
+            except Exception as exc:
+                reason = str(exc) or exc.__class__.__name__
+                if self._chain_index + 1 >= len(self.chain):
+                    raise
+                # Try each next provider; a provider that also fails
+                # (during migration or the retry) advances the chain.
+                advanced = False
+                while self._chain_index + 1 < len(self.chain):
+                    self._chain_index += 1
+                    candidate = self.chain[self._chain_index]
+                    try:
+                        await self._switch_provider(candidate, reason)
+                        advanced = True
+                        break
+                    except Exception as switch_exc:
+                        reason = str(switch_exc) or switch_exc.__class__.__name__
+                        logger.warning(
+                            "Embedding fallback %s also failed (%s)",
+                            provider_identity(candidate), reason[:500],
+                        )
+                if not advanced:
+                    # Chain exhausted during migration: last resort lexical
+                    # scoring over stored text is handled by callers.
+                    raise
 
     async def _ensure_reindexed(self) -> None:
         """Re-embed chunks stored under a different/legacy provider once."""
@@ -158,10 +188,11 @@ class RAGStore:
                 if self._chroma is not None:
                     # Migrate legacy unversioned chunks and any chunks
                     # uploaded while degraded to lexical fallback.
-                    lexical_id = provider_identity(LexicalEmbeddingProvider())
                     sources = [self.base_collection_name]
-                    if self.provider_id != lexical_id:
-                        sources.append(self._collection_name_for(lexical_id))
+                    for item in self.chain:
+                        name = self._collection_name_for(provider_identity(item))
+                        if name not in sources:
+                            sources.append(name)
                     existing_ids = set(self.collection.get(include=[]).get("ids") or []) if self.collection.count() else set()
                     records = []
                     for source_name in sources:

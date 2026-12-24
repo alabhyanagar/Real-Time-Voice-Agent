@@ -139,9 +139,16 @@ class DocumentIngestor:
         result = {"source_id": source_id, "filename": filename, "document_type": document_type, "chunks": len(records), "chunks_added": len(records), "uploaded_at": uploaded_at}
         status = self.store.status() if hasattr(self.store, "status") else {}
         if status.get("degraded"):
-            result["embedding_warning"] = (
-                "Semantic embeddings unavailable; document indexed with "
-                f"keyword-style fallback. {status.get('degraded_reason', '')}"
-            )
+            if status.get("semantic"):
+                result["embedding_warning"] = (
+                    "Primary embedding provider unavailable; document indexed "
+                    f"with fallback {status.get('effective_provider', '')}. "
+                    f"{status.get('degraded_reason', '')}"
+                )
+            else:
+                result["embedding_warning"] = (
+                    "Semantic embeddings unavailable; document indexed with "
+                    f"keyword-style fallback. {status.get('degraded_reason', '')}"
+                )
         result["embedding"] = status
         return result

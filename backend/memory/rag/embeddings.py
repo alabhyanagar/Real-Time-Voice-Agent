@@ -17,6 +17,11 @@ Selection (RAG_EMBEDDING_PROVIDER=auto, the default):
      works offline with no key, better than the old raw-token hash, but it
      is NOT semantic — paraphrases with no shared words will not match.
 
+Runtime failure of the primary (e.g. Gemini quota/retired model) walks
+this chain in order -- Gemini -> local llama.cpp Qwen3-Embedding ->
+lexical -- instead of dropping straight to lexical; the store migrates
+stored chunks to the effective provider.
+
 Every provider has a stable identity (name:model) used to version the
 stored index; changing provider triggers a reindex of existing chunks.
 """
@@ -94,7 +99,13 @@ class GeminiEmbeddingProvider:
 
     def __init__(self, api_key: str, model: str = ""):
         self.api_key = api_key
-        self.model = model or "text-embedding-004"
+        # text-embedding-004 was retired 2026-01-14; gemini-embedding-001
+        # is the stable text model and still accepts taskType (the newer
+        # gemini-embedding-2 needs task prefixes instead, so it is not
+        # the default here). Stale configured names map to the default.
+        if model in {"text-embedding-004", "embedding-001", "models/text-embedding-004"}:
+            model = ""
+        self.model = model.removeprefix("models/") if model else "gemini-embedding-001"
 
     def embed(self, texts: list[str], *, kind: str = "document") -> list[list[float]]:
         import httpx
@@ -289,7 +300,7 @@ def _llamacpp_available() -> bool:
 class OpenAICompatibleEmbeddingProvider:
     """Embeddings via llama.cpp server or a LiteLLM proxy.
 
-    llama.cpp:  llama-server -m model.gguf --embeddings --pooling mean \
+    llama.cpp:  llama-server -m model.gguf --embeddings --pooling last \
                     --host 127.0.0.1 --port 8080
     LiteLLM: point LLAMACPP_BASE_URL at the proxy (e.g.
     http://127.0.0.1:4000/v1) and LLAMACPP_EMBED_MODEL at an embedding
@@ -357,40 +368,70 @@ def _sentence_transformers_available() -> bool:
     return importlib.util.find_spec("sentence_transformers") is not None
 
 
-def select_embedding_provider(provider=None):
-    """Return the configured provider; never raises for missing keys/deps."""
+def embedding_provider_chain(provider=None):
+    """Ordered providers to try: primary first, lexical always last.
+
+    Gemini (when a key is set) is primary; a configured llama.cpp local
+    model (LLAMACPP_BASE_URL/LLAMACPP_EMBED_MODEL set) is in the chain
+    even if its probe has not succeeded yet, so a Gemini runtime failure
+    falls back to the local model instead of straight to lexical.
+    """
     if provider is not None:
-        return provider
+        chain = [provider]
+        if not isinstance(provider, LexicalEmbeddingProvider):
+            chain.append(LexicalEmbeddingProvider())
+        return chain
     choice = str(getattr(settings, "RAG_EMBEDDING_PROVIDER", "auto") or "auto").lower()
     model = str(getattr(settings, "RAG_EMBEDDING_MODEL", "") or "")
     gemini_key = str(getattr(settings, "GEMINI_API_KEY", "") or "")
     nvidia_key = str(getattr(settings, "NVIDIA_NIM_API_KEY", "") or "")
-    if choice == "gemini" and gemini_key:
-        return GeminiEmbeddingProvider(gemini_key, model)
-    if choice in {"nvidia", "nvidia_nim"} and nvidia_key:
-        return NvidiaEmbeddingProvider(nvidia_key, model)
-    if choice in {"llamacpp", "openai_compatible", "openai-compatible", "litellm"}:
-        return OpenAICompatibleEmbeddingProvider()
-    if choice == "ollama":
-        return OllamaEmbeddingProvider(model if model and "/" not in model else _ollama_model())
-    if choice == "local" and _sentence_transformers_available():
-        return LocalSentenceTransformerProvider(model)
-    if choice == "lexical":
-        return LexicalEmbeddingProvider()
-    if choice == "auto":
+
+    def auto_chain():
+        chain = []
         if gemini_key:
-            return GeminiEmbeddingProvider(gemini_key, model)
+            chain.append(GeminiEmbeddingProvider(gemini_key, model))
         if _ollama_available(_ollama_model()):
-            return OllamaEmbeddingProvider(_ollama_model())
-        if _llamacpp_available():
-            return OpenAICompatibleEmbeddingProvider()
+            chain.append(OllamaEmbeddingProvider(_ollama_model()))
+        if _llamacpp_configured():
+            chain.append(OpenAICompatibleEmbeddingProvider())
         if nvidia_key:
-            return NvidiaEmbeddingProvider(nvidia_key, model)
+            chain.append(NvidiaEmbeddingProvider(nvidia_key, model))
         if _sentence_transformers_available():
-            return LocalSentenceTransformerProvider(model)
-    # Explicit choice unavailable or auto with nothing configured: honest
-    # offline fallback instead of breaking startup.
-    return LexicalEmbeddingProvider()
+            chain.append(LocalSentenceTransformerProvider(model))
+        return chain
+
+    if choice == "lexical":
+        return [LexicalEmbeddingProvider()]
+    explicit = None
+    if choice == "gemini" and gemini_key:
+        explicit = GeminiEmbeddingProvider(gemini_key, model)
+    elif choice in {"nvidia", "nvidia_nim"} and nvidia_key:
+        explicit = NvidiaEmbeddingProvider(nvidia_key, model)
+    elif choice in {"llamacpp", "openai_compatible", "openai-compatible", "litellm"}:
+        explicit = OpenAICompatibleEmbeddingProvider()
+    elif choice == "ollama":
+        explicit = OllamaEmbeddingProvider(model if model and "/" not in model else _ollama_model())
+    elif choice == "local" and _sentence_transformers_available():
+        explicit = LocalSentenceTransformerProvider(model)
+    chain = auto_chain()
+    if explicit is not None:
+        # Explicit primary, then the other configured providers as
+        # runtime fallbacks (e.g. forced Gemini -> local llama.cpp).
+        chain = [explicit] + [p for p in chain if provider_identity(p) != provider_identity(explicit)]
+    chain.append(LexicalEmbeddingProvider())
+    # Dedupe by identity, preserving order.
+    seen, unique = set(), []
+    for item in chain:
+        identity = provider_identity(item)
+        if identity not in seen:
+            seen.add(identity)
+            unique.append(item)
+    return unique
+
+
+def select_embedding_provider(provider=None):
+    """Return the primary configured provider; never raises for missing keys/deps."""
+    return embedding_provider_chain(provider)[0]
 
 
 def provider_identity(provider) -> str:

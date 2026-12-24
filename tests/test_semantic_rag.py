@@ -262,3 +262,65 @@ def test_llamacpp_selection_explicit_alias_and_auto_gating(monkeypatch):
     for alias in ("llamacpp", "openai_compatible", "litellm"):
         monkeypatch.setattr(settings, "RAG_EMBEDDING_PROVIDER", alias)
         assert select_embedding_provider().name == "llamacpp"
+
+
+def test_gemini_failure_falls_back_to_llamacpp_not_lexical(tmp_path, monkeypatch):
+    import httpx
+
+    from backend.core.config import settings
+    from backend.memory.rag import embeddings
+
+    monkeypatch.setattr(settings, "RAG_EMBEDDING_PROVIDER", "auto")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.setattr(settings, "NVIDIA_NIM_API_KEY", "")
+    monkeypatch.setattr(settings, "RAG_EMBEDDING_MODEL", "")
+    monkeypatch.setattr(settings, "LLAMACPP_BASE_URL", "http://127.0.0.1:8080/v1")
+    monkeypatch.setattr(settings, "LLAMACPP_EMBED_MODEL", "Qwen3-Embedding-0.6B")
+    monkeypatch.setattr(embeddings, "_ollama_available", lambda model: False)
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        if "generativelanguage.googleapis.com" in url:
+            assert "gemini-embedding-001" in url
+            return httpx.Response(429, text="quota exceeded",
+                                  request=httpx.Request("POST", url))
+        assert url == "http://127.0.0.1:8080/v1/embeddings"
+        assert json["model"] == "Qwen3-Embedding-0.6B"
+        # Concept vectors: launch-ish texts -> [1,0], else [0,1].
+        data = []
+        for i, text in enumerate(json["input"]):
+            vector = [1.0, 0.0] if any(w in text.lower() for w in ("launch", "ship", "rollout")) else [0.0, 1.0]
+            data.append({"index": i, "embedding": vector})
+        return httpx.Response(200, json={"data": data},
+                              request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+
+    async def run():
+        store = RAGStore(path=str(tmp_path / "chroma"))
+        assert store.status()["primary_provider"] == "gemini:gemini-embedding-001"
+        result = await DocumentIngestor(store=store).ingest(
+            b"The rollout launch is scheduled for 14 March 2027.",
+            filename="plan.md", user_id="u", tenant_id="t",
+        )
+        assert result["chunks"] >= 1
+        status = store.status()
+        assert status["provider"] == "llamacpp"
+        assert status["semantic"] is True
+        assert status["effective_provider"] == "llamacpp:Qwen3-Embedding-0.6B"
+        assert status["primary_provider"] == "gemini:gemini-embedding-001"
+        assert "429" in status["fallback_reason"]
+        assert "fallback llamacpp" in result["embedding_warning"]
+        found = await RAGRetriever(store=store).retrieve(
+            "When does it ship?", user_id="u", tenant_id="t"
+        )
+        assert found["results"] and "14 March 2027" in found["results"][0]["text"]
+
+    asyncio.run(run())
+
+
+def test_gemini_default_model_current_and_retired_mapped():
+    from backend.memory.rag.embeddings import GeminiEmbeddingProvider
+
+    assert GeminiEmbeddingProvider("k").model == "gemini-embedding-001"
+    assert GeminiEmbeddingProvider("k", "text-embedding-004").model == "gemini-embedding-001"
+    assert GeminiEmbeddingProvider("k", "models/gemini-embedding-001").model == "gemini-embedding-001"
