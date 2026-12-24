@@ -1,10 +1,16 @@
 """Pluggable embedding providers for semantic document retrieval.
 
 Selection (RAG_EMBEDDING_PROVIDER=auto, the default):
-  1. Gemini hosted embeddings, if GEMINI_API_KEY is configured.
-  2. NVIDIA NIM hosted embeddings, if NVIDIA_NIM_API_KEY is configured.
-  3. Local sentence-transformers, only if the optional package is installed.
-  4. Improved lexical fallback (stemmed word + character n-gram hashing):
+  1. Gemini hosted embeddings, if GEMINI_API_KEY is configured (free tier).
+  2. Local Ollama embeddings, if Ollama is reachable and the embed model
+     is pulled (default nomic-embed-text, ~274MB, CPU-friendly, offline).
+     This is the recommended path when NVIDIA's hosted model has no free
+     endpoint: no key, no cost, fits 4GB VRAM (runs on CPU).
+  3. NVIDIA NIM hosted embeddings, if NVIDIA_NIM_API_KEY is configured
+     (note: nemotron-3.5-embed-1b had no free endpoint / DEGRADED hosted
+     function as of 2026-12-24; failure degrades to lexical).
+  4. Local sentence-transformers, only if the optional package is installed.
+  5. Improved lexical fallback (stemmed word + character n-gram hashing):
      works offline with no key, better than the old raw-token hash, but it
      is NOT semantic — paraphrases with no shared words will not match.
 
@@ -17,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+import time
 
 from backend.core.config import settings
 
@@ -144,6 +151,89 @@ class NvidiaEmbeddingProvider:
         return [_normalize(list(item["embedding"])) for item in data]
 
 
+_OLLAMA_PROBE_CACHE: dict = {}
+
+
+def _ollama_base_url() -> str:
+    configured = str(getattr(settings, "OLLAMA_BASE_URL", "") or "").rstrip("/")
+    if configured:
+        return configured[:-3] if configured.endswith("/v1") else configured
+    llm_base = str(getattr(settings, "LLM_BASE_URL", "") or "").rstrip("/")
+    if llm_base and "11434" in llm_base:
+        return llm_base[:-3] if llm_base.endswith("/v1") else llm_base
+    return "http://localhost:11434"
+
+
+def _ollama_model() -> str:
+    return str(getattr(settings, "OLLAMA_EMBED_MODEL", "") or "") or "nomic-embed-text"
+
+
+def _ollama_available(model: str) -> bool:
+    """True only if Ollama answers and the embed model is pulled.
+
+    Cached for 60s; a refused localhost connection fails fast, so auto
+    selection never stalls startup when Ollama is not installed.
+    """
+    base = _ollama_base_url()
+    key = (base, model)
+    now = time.monotonic()
+    cached = _OLLAMA_PROBE_CACHE.get(key)
+    if cached and now - cached[0] < 60:
+        return cached[1]
+    available = False
+    try:
+        import httpx
+
+        response = httpx.get(f"{base}/api/tags", timeout=1.0)
+        if response.status_code < 400:
+            names = [str(m.get("name", "")) for m in response.json().get("models", [])]
+            available = any(n == model or n.startswith(f"{model}:") for n in names)
+    except Exception:
+        available = False
+    _OLLAMA_PROBE_CACHE[key] = (now, available)
+    return available
+
+
+class OllamaEmbeddingProvider:
+    """Local embeddings via Ollama (default nomic-embed-text).
+
+    Setup: install Ollama, then `ollama pull nomic-embed-text`.
+    """
+
+    name = "ollama"
+    semantic = True
+    default_min_score = 0.45
+
+    def __init__(self, model: str = "", base_url: str = ""):
+        self.model = model or _ollama_model()
+        self.base_url = (base_url or _ollama_base_url()).rstrip("/")
+
+    def embed(self, texts: list[str], *, kind: str = "document") -> list[list[float]]:
+        import httpx
+
+        # nomic-embed-text is trained with task prefixes.
+        prefix = "search_query: " if kind == "query" else "search_document: "
+        prefixed = [prefix + text for text in texts]
+        try:
+            response = httpx.post(
+                f"{self.base_url}/api/embed",
+                json={"model": self.model, "input": prefixed},
+                timeout=60.0,
+            )
+        except Exception as exc:
+            raise EmbeddingProviderError(
+                f"ollama embeddings unreachable at {self.base_url} "
+                f"(is Ollama running? `ollama pull {self.model}`): {exc}"
+            ) from exc
+        _raise_for_status("ollama", response)
+        embeddings = response.json().get("embeddings") or []
+        if len(embeddings) != len(texts):
+            raise EmbeddingProviderError(
+                f"ollama embeddings returned {len(embeddings)} vectors for {len(texts)} texts"
+            )
+        return [_normalize(list(vector)) for vector in embeddings]
+
+
 class LocalSentenceTransformerProvider:
     name = "sentence_transformers"
     semantic = True
@@ -180,6 +270,8 @@ def select_embedding_provider(provider=None):
         return GeminiEmbeddingProvider(gemini_key, model)
     if choice in {"nvidia", "nvidia_nim"} and nvidia_key:
         return NvidiaEmbeddingProvider(nvidia_key, model)
+    if choice == "ollama":
+        return OllamaEmbeddingProvider(model if model and "/" not in model else _ollama_model())
     if choice == "local" and _sentence_transformers_available():
         return LocalSentenceTransformerProvider(model)
     if choice == "lexical":
@@ -187,6 +279,8 @@ def select_embedding_provider(provider=None):
     if choice == "auto":
         if gemini_key:
             return GeminiEmbeddingProvider(gemini_key, model)
+        if _ollama_available(_ollama_model()):
+            return OllamaEmbeddingProvider(_ollama_model())
         if nvidia_key:
             return NvidiaEmbeddingProvider(nvidia_key, model)
         if _sentence_transformers_available():

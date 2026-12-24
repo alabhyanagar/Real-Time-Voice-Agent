@@ -163,3 +163,43 @@ def test_nvidia_http_error_body_truncated_without_key(monkeypatch):
         assert "410" in str(exc)
         assert "secret-key-value" not in str(exc)
         assert len(str(exc)) < 600
+
+
+def test_ollama_provider_prefixes_and_parses(monkeypatch):
+    import httpx
+
+    from backend.memory.rag.embeddings import OllamaEmbeddingProvider
+
+    captured = {}
+
+    def fake_post(url, json=None, timeout=None):
+        captured["url"] = url
+        captured["json"] = json
+        return httpx.Response(200, json={"embeddings": [[3.0, 4.0], [0.0, 2.0]]},
+                              request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    provider = OllamaEmbeddingProvider()
+    vectors = provider.embed(["hello", "world"], kind="query")
+    assert captured["url"].endswith("/api/embed")
+    assert captured["json"]["model"] == "nomic-embed-text"
+    assert captured["json"]["input"] == ["search_query: hello", "search_query: world"]
+    assert vectors[0] == [0.6, 0.8]
+    assert provider.semantic is True
+
+
+def test_auto_prefers_ollama_over_nvidia_when_pulled(monkeypatch):
+    from backend.core.config import settings
+    from backend.memory.rag import embeddings
+
+    monkeypatch.setattr(settings, "RAG_EMBEDDING_PROVIDER", "auto")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "")
+    monkeypatch.setattr(settings, "NVIDIA_NIM_API_KEY", "nim-key")
+    monkeypatch.setattr(embeddings, "_ollama_available", lambda model: True)
+    provider = select_embedding_provider()
+    assert provider.name == "ollama"
+    assert provider.model == "nomic-embed-text"
+    # Explicit ollama choice works even before the probe succeeds;
+    # failure at embed time degrades to lexical in the store.
+    monkeypatch.setattr(settings, "RAG_EMBEDDING_PROVIDER", "ollama")
+    assert select_embedding_provider().name == "ollama"
