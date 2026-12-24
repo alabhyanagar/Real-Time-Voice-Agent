@@ -68,6 +68,8 @@ confirmation framework are implemented, but note the defaults:
 
 - Knowledge-base search is semantic with a Gemini key, local Ollama
   embeddings (`ollama pull nomic-embed-text`, recommended no-cost path),
+  a llama.cpp server started with `--embeddings` (or a LiteLLM proxy)
+  configured via `LLAMACPP_BASE_URL`/`LLAMACPP_EMBED_MODEL` in `.env`,
   or local sentence-transformers installed; otherwise it falls back to
   offline keyword-style matching. `/api/v1/capabilities` reports which
   is active.

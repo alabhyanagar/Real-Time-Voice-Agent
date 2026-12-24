@@ -6,11 +6,14 @@ Selection (RAG_EMBEDDING_PROVIDER=auto, the default):
      is pulled (default nomic-embed-text, ~274MB, CPU-friendly, offline).
      This is the recommended path when NVIDIA's hosted model has no free
      endpoint: no key, no cost, fits 4GB VRAM (runs on CPU).
-  3. NVIDIA NIM hosted embeddings, if NVIDIA_NIM_API_KEY is configured
+  3. llama.cpp / LiteLLM OpenAI-compatible embeddings, only if
+     LLAMACPP_BASE_URL or LLAMACPP_EMBED_MODEL is set and the endpoint
+     answers (never shadows Ollama).
+  4. NVIDIA NIM hosted embeddings, if NVIDIA_NIM_API_KEY is configured
      (note: nemotron-3.5-embed-1b had no free endpoint / DEGRADED hosted
      function as of 2026-12-24; failure degrades to lexical).
-  4. Local sentence-transformers, only if the optional package is installed.
-  5. Improved lexical fallback (stemmed word + character n-gram hashing):
+  5. Local sentence-transformers, only if the optional package is installed.
+  6. Improved lexical fallback (stemmed word + character n-gram hashing):
      works offline with no key, better than the old raw-token hash, but it
      is NOT semantic — paraphrases with no shared words will not match.
 
@@ -234,6 +237,102 @@ class OllamaEmbeddingProvider:
         return [_normalize(list(vector)) for vector in embeddings]
 
 
+_LLAMACPP_PROBE_CACHE: dict = {}
+
+
+def _llamacpp_configured() -> bool:
+    return bool(
+        str(getattr(settings, "LLAMACPP_BASE_URL", "") or "")
+        or str(getattr(settings, "LLAMACPP_EMBED_MODEL", "") or "")
+    )
+
+
+def _llamacpp_base_url() -> str:
+    configured = str(getattr(settings, "LLAMACPP_BASE_URL", "") or "").rstrip("/")
+    base = configured or "http://127.0.0.1:8080/v1"
+    return base if base.endswith("/v1") else f"{base}/v1"
+
+
+def _llamacpp_model() -> str:
+    return (
+        str(getattr(settings, "LLAMACPP_EMBED_MODEL", "") or "")
+        or str(getattr(settings, "RAG_EMBEDDING_MODEL", "") or "")
+        or "local-model"
+    )
+
+
+def _llamacpp_available() -> bool:
+    """Probe only when explicitly configured; cached 60s, 1s timeout."""
+    if not _llamacpp_configured():
+        return False
+    base = _llamacpp_base_url()
+    now = time.monotonic()
+    cached = _LLAMACPP_PROBE_CACHE.get(base)
+    if cached and now - cached[0] < 60:
+        return cached[1]
+    available = False
+    try:
+        import httpx
+
+        headers = {}
+        key = str(getattr(settings, "LLAMACPP_API_KEY", "") or "")
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        response = httpx.get(f"{base}/models", headers=headers, timeout=1.0)
+        available = response.status_code < 400
+    except Exception:
+        available = False
+    _LLAMACPP_PROBE_CACHE[base] = (now, available)
+    return available
+
+
+class OpenAICompatibleEmbeddingProvider:
+    """Embeddings via llama.cpp server or a LiteLLM proxy.
+
+    llama.cpp:  llama-server -m model.gguf --embeddings --pooling mean \
+                    --host 127.0.0.1 --port 8080
+    LiteLLM: point LLAMACPP_BASE_URL at the proxy (e.g.
+    http://127.0.0.1:4000/v1) and LLAMACPP_EMBED_MODEL at an embedding
+    model alias from the LiteLLM config (a chat alias will not embed).
+    """
+
+    name = "llamacpp"
+    semantic = True
+    default_min_score = 0.35
+
+    def __init__(self, model: str = "", base_url: str = "", api_key: str = ""):
+        self.model = model or _llamacpp_model()
+        base = (base_url or _llamacpp_base_url()).rstrip("/")
+        self.base_url = base if base.endswith("/v1") else f"{base}/v1"
+        self.api_key = api_key or str(getattr(settings, "LLAMACPP_API_KEY", "") or "")
+
+    def embed(self, texts: list[str], *, kind: str = "document") -> list[list[float]]:
+        import httpx
+
+        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        try:
+            response = httpx.post(
+                f"{self.base_url}/embeddings",
+                headers=headers,
+                json={"model": self.model, "input": texts, "encoding_format": "float"},
+                timeout=60.0,
+            )
+        except Exception as exc:
+            raise EmbeddingProviderError(
+                f"llamacpp embeddings unreachable at {self.base_url} "
+                f"(start llama-server with --embeddings, or check the "
+                f"LiteLLM proxy): {exc}"
+            ) from exc
+        _raise_for_status("llamacpp", response)
+        data = sorted(response.json().get("data") or [], key=lambda item: item.get("index", 0))
+        if len(data) != len(texts):
+            raise EmbeddingProviderError(
+                f"llamacpp embeddings returned {len(data)} vectors for {len(texts)} texts"
+            )
+        return [_normalize(list(item["embedding"])) for item in data]
+
+
+
 class LocalSentenceTransformerProvider:
     name = "sentence_transformers"
     semantic = True
@@ -270,6 +369,8 @@ def select_embedding_provider(provider=None):
         return GeminiEmbeddingProvider(gemini_key, model)
     if choice in {"nvidia", "nvidia_nim"} and nvidia_key:
         return NvidiaEmbeddingProvider(nvidia_key, model)
+    if choice in {"llamacpp", "openai_compatible", "openai-compatible", "litellm"}:
+        return OpenAICompatibleEmbeddingProvider()
     if choice == "ollama":
         return OllamaEmbeddingProvider(model if model and "/" not in model else _ollama_model())
     if choice == "local" and _sentence_transformers_available():
@@ -281,6 +382,8 @@ def select_embedding_provider(provider=None):
             return GeminiEmbeddingProvider(gemini_key, model)
         if _ollama_available(_ollama_model()):
             return OllamaEmbeddingProvider(_ollama_model())
+        if _llamacpp_available():
+            return OpenAICompatibleEmbeddingProvider()
         if nvidia_key:
             return NvidiaEmbeddingProvider(nvidia_key, model)
         if _sentence_transformers_available():

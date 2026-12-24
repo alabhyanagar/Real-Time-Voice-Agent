@@ -104,9 +104,10 @@ class Settings(BaseSettings):
     LOCAL_STATE_DB_PATH: str = "data/voice_agent_state.sqlite3"
     # None = per-embedding-provider default threshold.
     RAG_MIN_SCORE: Optional[float] = None
-    # auto|gemini|ollama|nvidia|local|lexical. auto prefers an existing
-    # Gemini key, then local Ollama if reachable with the embed model
-    # pulled, then NVIDIA NIM, then local sentence-transformers if
+    # auto|gemini|ollama|llamacpp|nvidia|local|lexical. auto prefers an
+    # existing Gemini key, then local Ollama if reachable with the embed
+    # model pulled, then llama.cpp/LiteLLM if configured, then NVIDIA
+    # NIM, then local sentence-transformers if
     # installed, else an offline lexical fallback (not semantic).
     RAG_EMBEDDING_PROVIDER: str = "auto"
     RAG_EMBEDDING_MODEL: str = ""
@@ -115,6 +116,11 @@ class Settings(BaseSettings):
     # install Ollama, `ollama pull nomic-embed-text`, restart the app.
     OLLAMA_EMBED_MODEL: str = "nomic-embed-text"
     OLLAMA_BASE_URL: str = ""  # empty = http://localhost:11434
+    # llama.cpp server / LiteLLM proxy embeddings (OpenAI-compatible).
+    # Auto-probed only when base URL or model is set; never shadows Ollama.
+    LLAMACPP_BASE_URL: str = ""  # empty = http://127.0.0.1:8080/v1
+    LLAMACPP_EMBED_MODEL: str = ""
+    LLAMACPP_API_KEY: str = ""  # optional; LiteLLM key if the proxy needs one
     RAG_MAX_DOCUMENT_BYTES: int = 10_000_000
     RAG_CHUNK_SIZE: int = 900
     RAG_CHUNK_OVERLAP: int = 120

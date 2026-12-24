@@ -203,3 +203,62 @@ def test_auto_prefers_ollama_over_nvidia_when_pulled(monkeypatch):
     # failure at embed time degrades to lexical in the store.
     monkeypatch.setattr(settings, "RAG_EMBEDDING_PROVIDER", "ollama")
     assert select_embedding_provider().name == "ollama"
+
+
+def test_llamacpp_provider_posts_openai_embeddings(monkeypatch):
+    import httpx
+
+    from backend.memory.rag.embeddings import OpenAICompatibleEmbeddingProvider
+
+    captured = {}
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        captured.update(url=url, headers=headers, json=json)
+        return httpx.Response(
+            200,
+            json={"data": [
+                {"index": 1, "embedding": [0.0, 2.0]},
+                {"index": 0, "embedding": [3.0, 4.0]},
+            ]},
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    provider = OpenAICompatibleEmbeddingProvider(
+        model="qwen3.5-4b", base_url="http://127.0.0.1:8080", api_key="local-key"
+    )
+    vectors = provider.embed(["hello", "world"], kind="query")
+    assert captured["url"] == "http://127.0.0.1:8080/v1/embeddings"
+    assert captured["headers"] == {"Authorization": "Bearer local-key"}
+    assert captured["json"]["model"] == "qwen3.5-4b"
+    assert captured["json"]["input"] == ["hello", "world"]
+    assert vectors == [[0.6, 0.8], [0.0, 1.0]]
+    assert provider.semantic is True
+
+
+def test_llamacpp_selection_explicit_alias_and_auto_gating(monkeypatch):
+    from backend.core.config import settings
+    from backend.memory.rag import embeddings
+
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "")
+    monkeypatch.setattr(settings, "NVIDIA_NIM_API_KEY", "")
+    monkeypatch.setattr(settings, "LLAMACPP_BASE_URL", "")
+    monkeypatch.setattr(settings, "LLAMACPP_EMBED_MODEL", "")
+    monkeypatch.setattr(embeddings, "_ollama_available", lambda model: False)
+    # Unconfigured: auto must not probe/select llama.cpp.
+    monkeypatch.setattr(settings, "RAG_EMBEDDING_PROVIDER", "auto")
+    assert select_embedding_provider().name != "llamacpp"
+    # Configured + reachable: auto selects it (after Ollama).
+    monkeypatch.setattr(settings, "LLAMACPP_EMBED_MODEL", "qwen3.5-4b")
+    monkeypatch.setattr(embeddings, "_llamacpp_available", lambda: True)
+    provider = select_embedding_provider()
+    assert provider.name == "llamacpp"
+    assert provider.model == "qwen3.5-4b"
+    assert provider.base_url == "http://127.0.0.1:8080/v1"
+    # Ollama still wins when both are available.
+    monkeypatch.setattr(embeddings, "_ollama_available", lambda model: True)
+    assert select_embedding_provider().name == "ollama"
+    # Explicit aliases work even before a probe succeeds.
+    for alias in ("llamacpp", "openai_compatible", "litellm"):
+        monkeypatch.setattr(settings, "RAG_EMBEDDING_PROVIDER", alias)
+        assert select_embedding_provider().name == "llamacpp"
