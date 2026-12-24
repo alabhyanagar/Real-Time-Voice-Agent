@@ -8,6 +8,7 @@ from langchain_core.tools import BaseTool
 from .safe_tools import calculate, get_current_time, time_difference
 from .knowledge_tools import knowledge_base_delete, knowledge_base_list
 from .memory_tools import memory_forget, memory_list, memory_remember
+from .reminder_tools import daily_briefing, reminder_cancel, reminder_create, reminder_list
 from .schemas import ToolRisk
 from .web_tools import get_weather, web_extract_facts, web_fetch, web_search, web_summarize
 from .google_tools import (
@@ -108,6 +109,10 @@ class ToolRegistry:
         "memory_remember",
         "memory_list",
         "memory_forget",
+        "reminder_create",
+        "reminder_list",
+        "reminder_cancel",
+        "daily_briefing",
         "web_search",
         "web_fetch",
         "get_weather",
@@ -155,6 +160,10 @@ class ToolRegistry:
             ToolDefinition(memory_remember, group="memory"),
             ToolDefinition(memory_list, group="memory"),
             ToolDefinition(memory_forget, risk_level="high", requires_confirmation=True, group="memory"),
+            ToolDefinition(reminder_create, group="reminders"),
+            ToolDefinition(reminder_list, group="reminders"),
+            ToolDefinition(reminder_cancel, risk_level="medium", requires_confirmation=True, group="reminders"),
+            ToolDefinition(daily_briefing, timeout_seconds=30.0, rate_limit=10, group="reminders"),
             ToolDefinition(workspace_list_files, timeout_seconds=10.0, group="workspace"),
             ToolDefinition(workspace_search, timeout_seconds=15.0, group="workspace"),
             ToolDefinition(workspace_read_file, timeout_seconds=10.0, group="workspace"),
@@ -255,6 +264,7 @@ class ToolRegistry:
 _ALWAYS = {"calculate", "get_current_time", "time_difference",
            "knowledge_base_list", "knowledge_base_delete"}
 _INTENT_GROUPS = (
+    (("remind", "reminder", "reminders", "daily briefing", "my briefing", "briefing", "what does my day"), {"reminder_create", "reminder_list", "reminder_cancel", "daily_briefing"}),
     (("remember", "forget", "what do you remember", "memory", "memories", "my favourite", "my favorite", "i prefer"), {"memory_remember", "memory_list", "memory_forget"}),
     (("knowledge base", "knowledge-base", "document", "uploaded", "upload", "file"), {"knowledge_base_list", "knowledge_base_delete"}),
     (("email", "gmail", "inbox", "mail", "send it", "reply", "unread", "draft"), {"google_gmail_search", "google_gmail_read", "google_gmail_inbox_summary", "google_gmail_read_aloud", "google_gmail_draft", "google_gmail_reply", "google_gmail_send", "google_contacts_search", "google_account_profile"}),

@@ -56,7 +56,7 @@ def effective_tool_groups(config=settings) -> list[str]:
     # in the system prompt; always register them even if a stale .env
     # TOOL_GROUPS predates the knowledge group (else the model calls
     # knowledge_base_list, which is not in request.tools, and the turn dies).
-    for always in ("safe", "knowledge", "memory"):
+    for always in ("safe", "knowledge", "memory", "reminders"):
         if always not in groups:
             groups.append(always)
     return groups

@@ -109,6 +109,8 @@ class PipelineOrchestrator:
         self._progress_spoken_turn: Optional[str] = None
         self._progress_speaking = asyncio.Event()
         self._response_audio_turn: Optional[str] = None
+        self._reminder_task: Optional[asyncio.Task] = None
+        self._reminder_speech_task: Optional[asyncio.Task] = None
 
     async def _safe_send_json(self, data: dict):
         try:
@@ -558,11 +560,44 @@ class PipelineOrchestrator:
             logger.warning("Conversation memory recovery failed: %s", exc)
         await self._set_state("LISTENING")
         await self._send_state("listening")
+        if getattr(settings, "REMINDERS_ENABLED", True):
+            self._reminder_task = asyncio.create_task(self._reminder_loop())
         await self._warn_voice_unavailable()
         if not self._session_recorded:
             self._session_recorded = True
             get_metrics().record_session_start(reconnect=bool(self.conversation_history))
         logger.info("Pipeline Orchestrator started.")
+
+    async def _reminder_loop(self):
+        """Poll durable reminders; fire due ones spoken+shown in-app.
+
+        First pass right after connect surfaces overdue reminders (app was
+        closed at due time) honestly as overdue. Manual Stop Speaking
+        (interrupt) cancels reminder speech like any other speech.
+        """
+        poll = max(1.0, float(getattr(settings, "REMINDER_POLL_SECONDS", 5.0) or 5.0))
+        while not self._closed:
+            try:
+                await self._fire_due_reminders()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Reminder check failed: %s", exc)
+            await asyncio.sleep(poll)
+
+    async def _fire_due_reminders(self):
+        if self.state != "LISTENING" or self.accumulated_transcript.strip():
+            return  # wait for a quiet moment; do not claim yet
+        from backend.memory.reminders import get_reminder_store
+        due = get_reminder_store().claim_due(
+            self.session.user_id, getattr(self.session, "tenant_id", "") or self.session.user_id)
+        for reminder in due:
+            overdue = reminder.get("overdue_seconds", 0) > 120
+            prefix = "Overdue reminder" if overdue else "Reminder"
+            message = f"{prefix}: {reminder['text']} (was due {reminder['due']})."
+            self._reminder_speech_task = asyncio.create_task(
+                self._speak_text(message, turn_id=str(uuid4())))
+            await self._reminder_speech_task
 
     async def handle_audio_chunk(self, audio_chunk: bytes):
         get_metrics().record_frames(received=1)
@@ -1010,6 +1045,9 @@ class PipelineOrchestrator:
         if self.current_task and not self.current_task.done():
             self.current_task.cancel()
             get_metrics().turns_cancelled.increment()
+        reminder_speech = getattr(self, "_reminder_speech_task", None)
+        if reminder_speech and not reminder_speech.done():
+            reminder_speech.cancel()
         self.tts.cancel()
         await self._set_state("LISTENING")
         self.accumulated_transcript = ""
@@ -1029,6 +1067,9 @@ class PipelineOrchestrator:
 
     async def close(self):
         self._closed = True
+        reminder_task = getattr(self, "_reminder_task", None)
+        if reminder_task and not reminder_task.done():
+            reminder_task.cancel()
         if self.current_task and not self.current_task.done():
             self.current_task.cancel()
         await self._stop_tool_filler()

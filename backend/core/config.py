@@ -116,6 +116,9 @@ class Settings(BaseSettings):
     RAG_TOP_K: int = 3
     RAG_CONTEXT_MAX_CHARS: int = 2400
     USER_TIMEZONE: str = "Asia/Kolkata"
+    USER_CITY: str = ""  # daily-briefing weather city; empty = weather skipped honestly
+    REMINDERS_ENABLED: bool = True
+    REMINDER_POLL_SECONDS: float = 5.0
 
     # Authentication and policy configuration. Enforcement is intentionally
     # deferred to the gateway-hardening step.
