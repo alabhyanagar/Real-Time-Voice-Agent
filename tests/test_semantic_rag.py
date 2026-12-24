@@ -99,3 +99,65 @@ def test_lexical_fallback_stems_and_ignores_stopwords():
     score = sum(x * y for x, y in zip(a, b))
     assert score > 0.5
     assert provider.semantic is False
+
+
+class Gone410Provider:
+    name = "nvidia_nim"
+    model = "nvidia/nv-embedqa-e5-v5"
+    semantic = True
+    default_min_score = 0.32
+
+    def embed(self, texts, *, kind="document"):
+        from backend.memory.rag.embeddings import EmbeddingProviderError
+
+        raise EmbeddingProviderError(
+            "nvidia_nim embeddings HTTP 410: model has reached end of life"
+        )
+
+
+def test_provider_410_upload_succeeds_lexical_and_status_degraded(tmp_path):
+    async def run():
+        store = RAGStore(path=str(tmp_path / "chroma"), embedding_provider=Gone410Provider())
+        result = await DocumentIngestor(store=store).ingest(
+            b"The project codename is Zephyr-9 and launch is 14 March 2027.",
+            filename="plan.md", user_id="u", tenant_id="t",
+        )
+        assert result["chunks"] >= 1
+        assert "embedding_warning" in result
+        status = store.status()
+        assert status["degraded"] is True
+        assert status["provider"] == "lexical"
+        assert status["semantic"] is False
+        assert "410" in status["degraded_reason"]
+        # Retrieval still works via lexical fallback.
+        retriever = RAGRetriever(store=store)
+        found = await retriever.retrieve("What is the project codename?", user_id="u", tenant_id="t")
+        assert found["results"] and "Zephyr-9" in found["results"][0]["text"]
+
+    asyncio.run(run())
+
+
+def test_nvidia_default_model_current_and_retired_mapped():
+    from backend.memory.rag.embeddings import NvidiaEmbeddingProvider
+
+    assert NvidiaEmbeddingProvider("k").model == "nvidia/nemotron-3-embed-1b"
+    assert NvidiaEmbeddingProvider("k", "nvidia/nv-embedqa-e5-v5").model == "nvidia/nemotron-3-embed-1b"
+    assert NvidiaEmbeddingProvider("k", "custom/model").model == "custom/model"
+
+
+def test_nvidia_http_error_body_truncated_without_key(monkeypatch):
+    import httpx
+
+    from backend.memory.rag.embeddings import EmbeddingProviderError, NvidiaEmbeddingProvider
+
+    def fake_post(url, **kwargs):
+        return httpx.Response(410, text="gone " * 500, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    try:
+        NvidiaEmbeddingProvider("secret-key-value").embed(["hello"])
+        raise AssertionError("expected EmbeddingProviderError")
+    except EmbeddingProviderError as exc:
+        assert "410" in str(exc)
+        assert "secret-key-value" not in str(exc)
+        assert len(str(exc)) < 600

@@ -151,11 +151,7 @@ async def runtime_capabilities():
 
         store = get_default_retriever().store
         rag_available = store.collection is not None or store.path.exists()
-        rag_embedding = {
-            "provider": store.provider.name,
-            "model": store.provider.model,
-            "semantic": bool(getattr(store.provider, "semantic", False)),
-        }
+        rag_embedding = store.status()
     except Exception:
         rag_available = False
         rag_embedding = {"provider": "unavailable", "model": "", "semantic": False}

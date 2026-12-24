@@ -20,6 +20,19 @@ import re
 
 from backend.core.config import settings
 
+class EmbeddingProviderError(RuntimeError):
+    """Hosted embedding call failed; message is safe to log (no key)."""
+
+
+def _raise_for_status(provider: str, response) -> None:
+    if response.status_code < 400:
+        return
+    body = (getattr(response, "text", "") or "")[:500]
+    raise EmbeddingProviderError(
+        f"{provider} embeddings HTTP {response.status_code}: {body}"
+    )
+
+
 _STOPWORDS = {
     "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "is",
     "are", "was", "were", "what", "when", "where", "who", "how", "my",
@@ -86,7 +99,7 @@ class GeminiEmbeddingProvider:
             ]},
             timeout=30.0,
         )
-        response.raise_for_status()
+        _raise_for_status("gemini", response)
         return [_normalize(list(item["values"])) for item in response.json()["embeddings"]]
 
 
@@ -97,7 +110,13 @@ class NvidiaEmbeddingProvider:
 
     def __init__(self, api_key: str, model: str = ""):
         self.api_key = api_key
-        self.model = model or "nvidia/nv-embedqa-e5-v5"
+        # nv-embedqa-e5-v5 was retired by NVIDIA (HTTP 410 Gone, live
+        # 2026-12-24); nemotron-3-embed-1b is the current hosted model.
+        # A stale RAG_EMBEDDING_MODEL naming the retired model is mapped
+        # to the current default instead of failing every upload.
+        if model in {"nvidia/nv-embedqa-e5-v5", "nv-embedqa-e5-v5"}:
+            model = ""
+        self.model = model or "nvidia/nemotron-3-embed-1b"
 
     def embed(self, texts: list[str], *, kind: str = "document") -> list[list[float]]:
         import httpx
@@ -113,7 +132,7 @@ class NvidiaEmbeddingProvider:
             },
             timeout=30.0,
         )
-        response.raise_for_status()
+        _raise_for_status("nvidia_nim", response)
         data = sorted(response.json()["data"], key=lambda item: item["index"])
         return [_normalize(list(item["embedding"])) for item in data]
 

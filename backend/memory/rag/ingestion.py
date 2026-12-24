@@ -136,4 +136,12 @@ class DocumentIngestor:
             for index, chunk in enumerate(chunks)
         ]
         await self.store.upsert(records)
-        return {"source_id": source_id, "filename": filename, "document_type": document_type, "chunks": len(records), "chunks_added": len(records), "uploaded_at": uploaded_at}
+        result = {"source_id": source_id, "filename": filename, "document_type": document_type, "chunks": len(records), "chunks_added": len(records), "uploaded_at": uploaded_at}
+        status = self.store.status() if hasattr(self.store, "status") else {}
+        if status.get("degraded"):
+            result["embedding_warning"] = (
+                "Semantic embeddings unavailable; document indexed with "
+                f"keyword-style fallback. {status.get('degraded_reason', '')}"
+            )
+        result["embedding"] = status
+        return result

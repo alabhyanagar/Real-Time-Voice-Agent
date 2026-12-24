@@ -39,6 +39,8 @@ class RAGStore:
         self.base_collection_name = collection_name
         self.collection_name = f"{collection_name}_{suffix}"
         self._reindexed = False
+        self.configured_provider_id = self.provider_id
+        self.degraded_reason = ""
         self.max_document_bytes = max_document_bytes or settings.RAG_MAX_DOCUMENT_BYTES
         self._lock = threading.RLock()
         self._chroma = client or getattr(runtime_resources, "chroma", None)
@@ -71,6 +73,81 @@ class RAGStore:
     async def _embed(self, texts: list[str], *, kind: str = "document") -> list[list[float]]:
         return await asyncio.to_thread(self.provider.embed, texts, kind=kind)
 
+    def status(self) -> dict[str, object]:
+        return {
+            "provider": self.provider.name,
+            "model": self.provider.model,
+            "semantic": bool(getattr(self.provider, "semantic", False)),
+            "degraded": bool(self.degraded_reason),
+            "degraded_reason": self.degraded_reason,
+            "configured_provider": self.configured_provider_id,
+        }
+
+    def _collection_name_for(self, provider_id: str) -> str:
+        suffix = hashlib.sha256(provider_id.encode()).hexdigest()[:8]
+        return f"{self.base_collection_name}_{suffix}"
+
+    async def _degrade_to_lexical(self, reason: str) -> None:
+        """Switch this store to lexical embeddings, migrating stored texts.
+
+        A hosted provider failure (e.g. NVIDIA retiring a model -> HTTP
+        410) must never fail an upload or a query. Existing chunk texts
+        are re-embedded lexically into the lexical collection so nothing
+        already uploaded becomes invisible; a later restart retries the
+        configured provider and migrates lexical chunks back.
+        """
+        if isinstance(self.provider, LexicalEmbeddingProvider):
+            self.degraded_reason = self.degraded_reason or reason
+            return
+        lexical = LexicalEmbeddingProvider()
+        lexical_id = provider_identity(lexical)
+        logger.warning(
+            "Embedding provider %s failed (%s); degrading to lexical fallback",
+            self.provider_id, reason[:500],
+        )
+        try:
+            if self.collection is not None and self._chroma is not None:
+                data = self.collection.get(include=["documents", "metadatas"])
+                ids = data.get("ids") or []
+                docs = data.get("documents") or []
+                metas = data.get("metadatas") or []
+                target = self._chroma.get_or_create_collection(
+                    name=self._collection_name_for(lexical_id),
+                    metadata={"hnsw:space": "cosine", "embedding_provider": lexical_id},
+                )
+                if ids:
+                    target.upsert(
+                        ids=[str(i) for i in ids],
+                        documents=[str(d) for d in docs],
+                        metadatas=[{**(m or {}), "embedding_provider": lexical_id} for m in metas],
+                        embeddings=lexical.embed([str(d) for d in docs]),
+                    )
+                self.collection = target
+                self.collection_name = self._collection_name_for(lexical_id)
+            else:
+                with self._lock:
+                    records = self._fallback_records()
+                    for record, vector in zip(records, lexical.embed([str(r.get("text", "")) for r in records])):
+                        record["embedding"] = vector
+                        record.setdefault("metadata", {})["embedding_provider"] = lexical_id
+                    if records:
+                        self._write_fallback(records)
+        except Exception:
+            logger.exception("Lexical degradation migration failed; continuing lexically")
+        self.provider = lexical
+        self.provider_id = lexical_id
+        self.degraded_reason = reason[:500]
+        self._reindexed = True
+
+    async def _embed_or_degrade(self, texts: list[str], *, kind: str = "document") -> list[list[float]]:
+        try:
+            return await self._embed(texts, kind=kind)
+        except Exception as exc:
+            if isinstance(self.provider, LexicalEmbeddingProvider):
+                raise
+            await self._degrade_to_lexical(str(exc) or exc.__class__.__name__)
+            return await self._embed(texts, kind=kind)
+
     async def _ensure_reindexed(self) -> None:
         """Re-embed chunks stored under a different/legacy provider once."""
         if self._reindexed:
@@ -78,32 +155,47 @@ class RAGStore:
         self._reindexed = True
         try:
             if self.collection is not None:
-                if self.collection.count() == 0 and self._chroma is not None:
-                    try:
-                        legacy = self._chroma.get_collection(name=self.base_collection_name)
-                    except Exception:
-                        legacy = None
-                    if legacy is not None and legacy.count():
+                if self._chroma is not None:
+                    # Migrate legacy unversioned chunks and any chunks
+                    # uploaded while degraded to lexical fallback.
+                    lexical_id = provider_identity(LexicalEmbeddingProvider())
+                    sources = [self.base_collection_name]
+                    if self.provider_id != lexical_id:
+                        sources.append(self._collection_name_for(lexical_id))
+                    existing_ids = set(self.collection.get(include=[]).get("ids") or []) if self.collection.count() else set()
+                    records = []
+                    for source_name in sources:
+                        if source_name == self.collection_name:
+                            continue
+                        try:
+                            legacy = self._chroma.get_collection(name=source_name)
+                        except Exception:
+                            continue
+                        if not legacy.count():
+                            continue
                         data = legacy.get(include=["documents", "metadatas"])
-                        records = [
+                        records.extend(
                             {"id": i, "text": t, "metadata": {**(m or {}), "embedding_provider": self.provider_id}}
                             for i, t, m in zip(data.get("ids") or [], data.get("documents") or [], data.get("metadatas") or [])
-                        ]
-                        if records:
-                            vectors = await self._embed([str(r["text"]) for r in records])
-                            self.collection.upsert(
-                                ids=[str(r["id"]) for r in records],
-                                documents=[str(r["text"]) for r in records],
-                                metadatas=[r["metadata"] for r in records],
-                                embeddings=vectors,
-                            )
-                            logger.info("Reindexed %d legacy RAG chunks with %s", len(records), self.provider_id)
+                            if i not in existing_ids
+                        )
+                    if records:
+                        vectors = await self._embed_or_degrade([str(r["text"]) for r in records])
+                        for r in records:
+                            r["metadata"]["embedding_provider"] = self.provider_id
+                        self.collection.upsert(
+                            ids=[str(r["id"]) for r in records],
+                            documents=[str(r["text"]) for r in records],
+                            metadatas=[r["metadata"] for r in records],
+                            embeddings=vectors,
+                        )
+                        logger.info("Reindexed %d legacy RAG chunks with %s", len(records), self.provider_id)
                 return
             with self._lock:
                 records = self._fallback_records()
             stale = [r for r in records if r.get("metadata", {}).get("embedding_provider") != self.provider_id]
             if stale:
-                vectors = await self._embed([str(r.get("text", "")) for r in stale])
+                vectors = await self._embed_or_degrade([str(r.get("text", "")) for r in stale])
                 for record, vector in zip(stale, vectors):
                     record["embedding"] = vector
                     record.setdefault("metadata", {})["embedding_provider"] = self.provider_id
@@ -120,9 +212,9 @@ class RAGStore:
         if not records:
             return
         await self._ensure_reindexed()
+        vectors = await self._embed_or_degrade([str(record["text"]) for record in records])
         for record in records:
             record.setdefault("metadata", {})["embedding_provider"] = self.provider_id
-        vectors = await self._embed([str(record["text"]) for record in records])
         if self.collection is not None:
             self.collection.upsert(
                 ids=[str(record["id"]) for record in records],
@@ -188,7 +280,7 @@ class RAGStore:
         await self._ensure_reindexed()
         where = {"$and": [{"tenant_id": tenant_id}, {"$or": [{"user_id": user_id}, {"access_policy": "tenant"}]}]}
         try:
-            query_vector = (await self._embed([query], kind="query"))[0]
+            query_vector = (await self._embed_or_degrade([query], kind="query"))[0]
         except Exception:
             logger.exception("Embedding query failed (%s); lexical fallback", self.provider_id)
             return self._lexical_query(user_id=user_id, tenant_id=tenant_id, query=query, top_k=top_k, where=where)
