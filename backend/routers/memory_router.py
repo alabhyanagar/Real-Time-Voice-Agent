@@ -6,6 +6,7 @@ import re
 from backend.core.config import settings
 from backend.core.security import authenticate_http
 from backend.memory import get_default_memory
+from backend.memory.long_term import get_long_term_memory
 
 router = APIRouter(prefix="/memory", tags=["conversation-memory"])
 
@@ -15,6 +16,11 @@ def _user_id(request: Request) -> str:
     if not claims or not claims.get("sub"):
         raise HTTPException(status_code=401, detail="Authentication required")
     return str(claims["sub"])
+
+
+def _tenant_id(request: Request, user_id: str) -> str:
+    claims = authenticate_http(request) or {}
+    return str(claims.get("tenant_id", claims.get("tid", user_id)))
 
 
 def _is_anonymous(user_id: str) -> bool:
@@ -51,8 +57,26 @@ async def export_memory(request: Request, session_id: str | None = None):
         session_id = _session_id(session_id)
         await _require_session(user_id, session_id)
         exported = await get_default_memory().export_session(user_id, session_id)
-        return {"user_id": user_id, "sessions": [exported]}
-    return await get_default_memory().export_user(user_id)
+        return {"user_id": user_id, "sessions": [exported],
+                "long_term_memories": get_long_term_memory().list_memories(user_id, _tenant_id(request, user_id))}
+    exported = await get_default_memory().export_user(user_id)
+    exported["long_term_memories"] = get_long_term_memory().list_memories(user_id, _tenant_id(request, user_id))
+    return exported
+
+
+@router.get("/long-term")
+async def export_long_term_memory(request: Request):
+    """Export durable long-term memories (separate from session history)."""
+    user_id = _user_id(request)
+    memories = get_long_term_memory().list_memories(user_id, _tenant_id(request, user_id))
+    return {"user_id": user_id, "long_term_memories": memories, "count": len(memories),
+            "note": "Clearing a conversation session does not delete long-term memories; use DELETE /memory/long-term or say 'forget ...'."}
+
+
+@router.delete("/long-term")
+async def delete_long_term_memory(request: Request):
+    user_id = _user_id(request)
+    return {"deleted": get_long_term_memory().clear(user_id, _tenant_id(request, user_id))}
 
 
 @router.get("/{session_id}")

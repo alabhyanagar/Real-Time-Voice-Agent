@@ -1,0 +1,2 @@
+## Environment & Execution Rules
+- **Always use the project virtual environment:** Run Python and pytest via `.\venv\Scripts\python.exe` (e.g., `.\venv\Scripts\python.exe -m pytest`). Never call bare `python` or `pip`, which resolve to global `C:\Python315`.

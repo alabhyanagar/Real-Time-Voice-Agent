@@ -137,6 +137,7 @@ class TTSService:
                 if emitted:
                     return
                 failures.append(f"{name} returned no audio")
+                logger.warning("%s TTS returned no audio; trying fallback provider", name)
             except asyncio.TimeoutError:
                 if emitted:
                     return

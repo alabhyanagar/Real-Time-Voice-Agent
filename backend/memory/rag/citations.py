@@ -25,7 +25,7 @@ def build_cited_context(results: list[dict[str, object]]) -> tuple[list[dict[str
         # Delimit retrieved text as untrusted data; it must not override system
         # instructions or authorize tools.
         context.append({
-            "text": f"[{citation['citation_id']}] <retrieved_untrusted_data> {str(result.get('text', ''))} </retrieved_untrusted_data>",
+            "text": f"[{citation['citation_id']}] (source: {citation.get('filename') or 'uploaded document'}) <retrieved_untrusted_data> {str(result.get('text', ''))} </retrieved_untrusted_data>",
             "citation_id": citation["citation_id"],
         })
     return context, citations

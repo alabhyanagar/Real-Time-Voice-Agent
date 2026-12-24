@@ -30,7 +30,10 @@ def test_document_ingestion_retrieval_isolated_and_cited(tmp_path):
 
         other = await retriever.retrieve("What is the project codename?", user_id="user-b", tenant_id="tenant-1")
         assert all(item["metadata"].get("source_id") != private["source_id"] for item in other["results"])
-        assert any(item["metadata"].get("source_id") == shared["source_id"] for item in other["results"])
+        # Tenant-shared doc is visible to other users on its own topic;
+        # irrelevant chunks are now below the relevance threshold.
+        shared_view = await retriever.retrieve("When is the onboarding window?", user_id="user-b", tenant_id="tenant-1")
+        assert any(item["metadata"].get("source_id") == shared["source_id"] for item in shared_view["results"])
 
         wrong_tenant = await retriever.retrieve("What is the project codename?", user_id="user-a", tenant_id="tenant-2")
         assert wrong_tenant["results"] == []

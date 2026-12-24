@@ -93,19 +93,43 @@ class Settings(BaseSettings):
     MEMORY_CANCEL_TTL_SECONDS: int = 300
     MEMORY_SUMMARY_MAX_CHARS: int = 2_000
     MEMORY_MAX_MESSAGE_CHARS: int = 32_000
+    LONG_TERM_MEMORY_ENABLED: bool = True
+    LONG_TERM_MEMORY_MAX_CHARS: int = 1200
+    LONG_TERM_MEMORY_MAX_ITEMS: int = 200
     POSTGRES_DSN: str = "postgresql+asyncpg://voice_agent:voice_agent@localhost:5432/voice_agent"
     CHROMA_PATH: str = "data/chroma"
     # File-backed local state (conversation memory + quota) used when Redis
     # is not configured, so a restart does not silently forget everything.
     LOCAL_STATE_PERSISTENCE: bool = True
     LOCAL_STATE_DB_PATH: str = "data/voice_agent_state.sqlite3"
-    RAG_MIN_SCORE: float = 0.2
+    # None = per-embedding-provider default threshold.
+    RAG_MIN_SCORE: Optional[float] = None
+    # auto|gemini|ollama|llamacpp|nvidia|local|lexical. auto prefers an
+    # existing Gemini key, then local Ollama if reachable with the embed
+    # model pulled, then llama.cpp/LiteLLM if configured, then NVIDIA
+    # NIM, then local sentence-transformers if
+    # installed, else an offline lexical fallback (not semantic).
+    RAG_EMBEDDING_PROVIDER: str = "auto"
+    RAG_EMBEDDING_MODEL: str = ""
+    NVIDIA_NIM_API_KEY: str = ""
+    # Local Ollama embeddings (recommended no-cost semantic path):
+    # install Ollama, `ollama pull nomic-embed-text`, restart the app.
+    OLLAMA_EMBED_MODEL: str = "nomic-embed-text"
+    OLLAMA_BASE_URL: str = ""  # empty = http://localhost:11434
+    # llama.cpp server / LiteLLM proxy embeddings (OpenAI-compatible).
+    # Auto-probed only when base URL or model is set; never shadows Ollama.
+    LLAMACPP_BASE_URL: str = ""  # empty = http://127.0.0.1:8080/v1
+    LLAMACPP_EMBED_MODEL: str = ""
+    LLAMACPP_API_KEY: str = ""  # optional; LiteLLM key if the proxy needs one
     RAG_MAX_DOCUMENT_BYTES: int = 10_000_000
     RAG_CHUNK_SIZE: int = 900
     RAG_CHUNK_OVERLAP: int = 120
     RAG_TOP_K: int = 3
     RAG_CONTEXT_MAX_CHARS: int = 2400
     USER_TIMEZONE: str = "Asia/Kolkata"
+    USER_CITY: str = ""  # daily-briefing weather city; empty = weather skipped honestly
+    REMINDERS_ENABLED: bool = True
+    REMINDER_POLL_SECONDS: float = 5.0
 
     # Authentication and policy configuration. Enforcement is intentionally
     # deferred to the gateway-hardening step.
@@ -228,7 +252,7 @@ class Settings(BaseSettings):
             raise ValueError("Quota limits cannot be negative; use 0 for unlimited")
         if self.RAG_CONTEXT_MAX_CHARS <= 0:
             raise ValueError("RAG_CONTEXT_MAX_CHARS must be positive")
-        if not 0.0 <= self.RAG_MIN_SCORE <= 1.0:
+        if self.RAG_MIN_SCORE is not None and not 0.0 <= self.RAG_MIN_SCORE <= 1.0:
             raise ValueError("RAG_MIN_SCORE must be between 0 and 1")
 
         if self.WS_MAX_MESSAGE_BYTES <= 0:

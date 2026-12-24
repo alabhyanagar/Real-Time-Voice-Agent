@@ -7,6 +7,8 @@ from langchain_core.tools import BaseTool
 
 from .safe_tools import calculate, get_current_time, time_difference
 from .knowledge_tools import knowledge_base_delete, knowledge_base_list
+from .memory_tools import memory_forget, memory_list, memory_remember
+from .reminder_tools import daily_briefing, reminder_cancel, reminder_create, reminder_list
 from .schemas import ToolRisk
 from .web_tools import get_weather, web_extract_facts, web_fetch, web_search, web_summarize
 from .google_tools import (
@@ -16,6 +18,7 @@ from .google_tools import (
     DRIVE_FILE_SCOPE,
     DRIVE_METADATA_SCOPE,
     DRIVE_READ_SCOPE,
+    DRIVE_SCOPE,
     GMAIL_COMPOSE_SCOPE,
     GMAIL_READ_SCOPE,
     GMAIL_SEND_SCOPE,
@@ -29,6 +32,7 @@ from .google_tools import (
     google_contacts_search,
     google_drive_create,
     google_drive_delete,
+    google_drive_download,
     google_drive_read,
     google_drive_search,
     google_drive_update,
@@ -102,6 +106,13 @@ class ToolRegistry:
         "time_difference",
         "knowledge_base_list",
         "knowledge_base_delete",
+        "memory_remember",
+        "memory_list",
+        "memory_forget",
+        "reminder_create",
+        "reminder_list",
+        "reminder_cancel",
+        "daily_briefing",
         "web_search",
         "web_fetch",
         "get_weather",
@@ -124,6 +135,12 @@ class ToolRegistry:
         "google_calendar_cancel",
         "google_contacts_search",
         "google_account_profile",
+        "google_drive_search",
+        "google_drive_read",
+        "google_drive_create",
+        "google_drive_update",
+        "google_drive_delete",
+        "google_drive_download",
         "sms_send",
         "call_place",
     })
@@ -140,6 +157,13 @@ class ToolRegistry:
             ToolDefinition(time_difference, group="safe"),
             ToolDefinition(knowledge_base_list, group="knowledge"),
             ToolDefinition(knowledge_base_delete, risk_level="high", requires_confirmation=True, group="knowledge"),
+            ToolDefinition(memory_remember, group="memory"),
+            ToolDefinition(memory_list, group="memory"),
+            ToolDefinition(memory_forget, risk_level="high", requires_confirmation=True, group="memory"),
+            ToolDefinition(reminder_create, group="reminders"),
+            ToolDefinition(reminder_list, group="reminders"),
+            ToolDefinition(reminder_cancel, risk_level="medium", requires_confirmation=True, group="reminders"),
+            ToolDefinition(daily_briefing, timeout_seconds=30.0, rate_limit=10, group="reminders"),
             ToolDefinition(workspace_list_files, timeout_seconds=10.0, group="workspace"),
             ToolDefinition(workspace_search, timeout_seconds=15.0, group="workspace"),
             ToolDefinition(workspace_read_file, timeout_seconds=10.0, group="workspace"),
@@ -175,9 +199,10 @@ class ToolRegistry:
             ToolDefinition(google_calendar_cancel, risk_level="high", requires_confirmation=True, required_scopes=(CALENDAR_EVENTS_SCOPE,), timeout_seconds=15.0, rate_limit=5, group="google"),
             ToolDefinition(google_drive_search, required_scopes=(DRIVE_METADATA_SCOPE,), timeout_seconds=15.0, rate_limit=30, group="google"),
             ToolDefinition(google_drive_read, required_scopes=(DRIVE_READ_SCOPE,), timeout_seconds=15.0, rate_limit=30, group="google"),
-            ToolDefinition(google_drive_create, risk_level="medium", requires_confirmation=True, required_scopes=(DRIVE_FILE_SCOPE,), timeout_seconds=15.0, rate_limit=10, group="google"),
-            ToolDefinition(google_drive_update, risk_level="medium", requires_confirmation=True, required_scopes=(DRIVE_FILE_SCOPE,), timeout_seconds=15.0, rate_limit=10, group="google"),
-            ToolDefinition(google_drive_delete, risk_level="high", requires_confirmation=True, required_scopes=(DRIVE_FILE_SCOPE,), timeout_seconds=15.0, rate_limit=5, group="google"),
+            ToolDefinition(google_drive_create, risk_level="medium", requires_confirmation=True, required_scopes=(DRIVE_SCOPE,), timeout_seconds=15.0, rate_limit=10, group="google"),
+            ToolDefinition(google_drive_update, risk_level="medium", requires_confirmation=True, required_scopes=(DRIVE_SCOPE,), timeout_seconds=15.0, rate_limit=10, group="google"),
+            ToolDefinition(google_drive_delete, risk_level="high", requires_confirmation=True, required_scopes=(DRIVE_SCOPE,), timeout_seconds=15.0, rate_limit=5, group="google"),
+            ToolDefinition(google_drive_download, risk_level="medium", requires_confirmation=True, required_scopes=(DRIVE_READ_SCOPE,), timeout_seconds=30.0, rate_limit=10, group="google"),
             ToolDefinition(graph_mail_search, required_scopes=(GRAPH_MAIL_READ,), timeout_seconds=15.0, rate_limit=30, group="microsoft"),
             ToolDefinition(graph_mail_read, required_scopes=(GRAPH_MAIL_READ,), timeout_seconds=15.0, rate_limit=30, group="microsoft"),
             ToolDefinition(graph_mail_draft, risk_level="medium", requires_confirmation=True, required_scopes=(GRAPH_MAIL_WRITE,), timeout_seconds=15.0, rate_limit=10, group="microsoft"),
@@ -239,10 +264,13 @@ class ToolRegistry:
 _ALWAYS = {"calculate", "get_current_time", "time_difference",
            "knowledge_base_list", "knowledge_base_delete"}
 _INTENT_GROUPS = (
+    (("remind", "reminder", "reminders", "daily briefing", "my briefing", "briefing", "what does my day"), {"reminder_create", "reminder_list", "reminder_cancel", "daily_briefing"}),
+    (("remember", "forget", "what do you remember", "memory", "memories", "my favourite", "my favorite", "i prefer"), {"memory_remember", "memory_list", "memory_forget"}),
     (("knowledge base", "knowledge-base", "document", "uploaded", "upload", "file"), {"knowledge_base_list", "knowledge_base_delete"}),
     (("email", "gmail", "inbox", "mail", "send it", "reply", "unread", "draft"), {"google_gmail_search", "google_gmail_read", "google_gmail_inbox_summary", "google_gmail_read_aloud", "google_gmail_draft", "google_gmail_reply", "google_gmail_send", "google_contacts_search", "google_account_profile"}),
     (("calendar", "event", "meeting", "schedule", "appointment", "tomorrow", "reschedule", "cancel"), {"google_calendar_list", "google_calendar_create", "google_calendar_update", "google_calendar_cancel", "google_contacts_search"}),
     (("contact", "phone number", "address of"), {"google_contacts_search", "google_account_profile"}),
+    (("drive", "google drive", "document in drive", "in my drive", "resume", "spreadsheet", "google doc", "download"), {"google_drive_search", "google_drive_read", "google_drive_create", "google_drive_update", "google_drive_delete", "google_drive_download"}),
     (("workspace", "codebase", "demo_workspace", "demo workspace", "file", "folder", "document in my", "notes.txt", ".md", ".txt", "delete", "remove"), {"workspace_list_files", "workspace_search", "workspace_read_file", "workspace_create_file", "workspace_apply_patch", "workspace_delete_file"}),
     (("weather", "temperature", "rain"), {"get_weather", "web_search"}),
     (("search", "news", "latest", "who is", "what is the", "look up", "website", "url", "http"), {"web_search", "web_fetch"}),

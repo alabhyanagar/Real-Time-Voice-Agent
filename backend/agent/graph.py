@@ -64,6 +64,7 @@ class VoiceAgentGraph:
         turn_id: str = "local-turn",
         generation_id: str = "local-generation",
         retrieved_context: list[dict[str, Any]] | None = None,
+        long_term_memories: list[str] | None = None,
         cancel_event: asyncio.Event | None = None,
     ) -> AsyncGenerator[str, None]:
         """Run graph stages while preserving provider token timing."""
@@ -74,6 +75,7 @@ class VoiceAgentGraph:
             turn_id=turn_id,
             generation_id=generation_id,
             retrieved_context=retrieved_context,
+            long_term_memories=long_term_memories,
         )
         token_queue: asyncio.Queue[str | None] = asyncio.Queue()
         response_text = ""
